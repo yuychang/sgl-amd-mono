@@ -31,7 +31,8 @@ import torch
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_spec",),
+    "srt/runtime_context.py": ("get_spec", "get_parallel", '"dcp_enabled"'),
+    "srt/arg_groups/fields/parallel.py": ("dcp_replicate_q_proj",),
     "srt/models/kimi_k3.py": (
         "KimiK3MoE",
         "AuxHiddenStateList",
@@ -40,7 +41,51 @@ SGLANG_READS = {
         # the routed experts the launch's top-k / sort feed (_routed, _experts)
         "_forward_routed",
         "_route_quant_fuse_eligible",
+        # DSA layers stop before o_proj for dsa_post
+        "forward_pre_o_proj",
+        "use_output_gate",
+        "g_proj",
+        '"_mono_pre"',
+        "mlp_res_norm",
+        "mlp_res_proj",
+        "prev_valid_blocks",
     ),
+    "srt/layers/layer_boundary/__init__.py": (
+        "AttentionInputs",
+        "get_attn_tp_context",
+    ),
+    "srt/layers/layer_boundary/adapters/attention.py": (
+        "set_attn_inputs",
+        "clear_attn_inputs",
+    ),
+    "srt/models/deepseek_v2.py": (
+        "prepare_qkv_latent",
+        "fused_qkv_a_proj_with_mqa",
+        "q_a_layernorm",
+        "kv_a_layernorm",
+        "q_b_proj",
+        "q_b_proj_qrep_weight",
+        "w_kc_qrep",
+        "use_deep_gemm_bmm",
+        "use_dsa",
+        "q_lora_rank",
+        "kv_lora_rank",
+        "qk_rope_head_dim",
+        "num_local_heads",
+        "dcp_size",
+        "qk_head_dim",
+        "indexer",
+    ),
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py": (
+        "is_dcp_q_replicate_phase",
+    ),
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
+        "forward_absorb_rocm_prepare",
+        '"_mono_pre"',
+    ),
+    "srt/layers/attention/dsa/dsa_indexer.py": ("wk", "weights_proj", "wq_b"),
+    "srt/layers/attention/dsa/indexer_prologue_hip.py": ('"_mono_pre"',),
+    "srt/layers/activation.py": ("SituAndMul", "beta", "linear_beta"),
     # the new dev_amd moved KimiK3MoE's ROCm paths into kimi_k3_amd
     "srt/models/kimi_k3_amd/moe.py": (
         "_vector_aligned",
@@ -90,7 +135,7 @@ SGLANG_READS = {
     "srt/mem_cache/kv/router.py": ("view_layer_id",),
 }
 
-TP, H, SL, E, NF, LAT = 8, 7168, 896, 896, 2096, 3584
+TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
 # requests a tuned config (CFGS) is for
 TUNED_REQS = (2, 4, 8, 16, 32, 48)
 # requests a bucket holds; its rows are L x requests. A step runs the smallest bucket
@@ -512,6 +557,279 @@ def _tail_fusable(layer) -> bool:
     )
 
 
+def _dsa_fusable(layer) -> bool:
+    """Whether a non-KDA (DSA) layer can run its post-attention chain in ``dsa_post``."""
+    if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1") != "1":
+        return False
+    attn = layer.self_attn
+    if (
+        not _tail_fusable(layer)
+        or getattr(layer, "is_block_write_layer", False)
+        or getattr(layer, "all_reduce_fusion", False)
+        or not getattr(attn, "use_output_gate", False)
+        or not hasattr(attn, "forward_pre_o_proj")
+        or getattr(layer, "mlp_res_norm", None) is None
+        or getattr(layer, "mlp_res_proj", None) is None
+    ):
+        return False
+    wo = getattr(getattr(attn, "o_proj", None), "weight", None)
+    ln = getattr(layer, "post_attention_layernorm", None)
+    w_ln = getattr(ln, "weight", None)
+    res_norm = layer.mlp_res_norm
+    res_proj_w = getattr(layer.mlp_res_proj, "weight", None)
+    from sglang.srt.layers.activation import SituAndMul
+
+    shared = getattr(layer.mlp, "shared_experts", None)
+    act_fn = getattr(shared, "act_fn", None)
+    w_sd = getattr(getattr(shared, "down_proj", None), "weight", None)
+    return (
+        wo is not None
+        and getattr(attn.o_proj, "bias", None) is None
+        and wo.dtype == torch.bfloat16
+        and tuple(wo.shape) == (H, KO)
+        and wo.is_contiguous()
+        and w_ln is not None
+        and w_ln.dtype == torch.bfloat16
+        and tuple(w_ln.shape) == (H,)
+        and w_ln.is_contiguous()
+        and res_proj_w is not None
+        and res_proj_w.numel() == H
+        and getattr(res_norm, "variance_epsilon", None)
+        == getattr(ln, "variance_epsilon", None)
+        and isinstance(act_fn, SituAndMul)
+        and act_fn.beta == 4.0
+        and act_fn.linear_beta == 25.0
+        and w_sd is not None
+        and getattr(shared.down_proj, "bias", None) is None
+        and w_sd.dtype == torch.bfloat16
+        and tuple(w_sd.shape) == (H, SI)
+        and w_sd.is_contiguous()
+    )
+
+
+def _pre_o_proj(layer, x, positions, fb, zero_allocator):
+    """Run ``layer.self_attn`` up to the gated bf16 ``[rows, KO]`` input of ``o_proj``."""
+    from sglang.srt.layers.layer_boundary import (
+        AttentionInputs,
+        get_attn_tp_context,
+    )
+
+    attn = layer.self_attn
+    latent = getattr(attn, "prepare_qkv_latent", None)
+    if latent is not None:
+        get_attn_tp_context().set_attn_inputs(AttentionInputs(x, fb, latent))
+    try:
+        return attn.forward_pre_o_proj(
+            hidden_states=x,
+            positions=positions,
+            forward_batch=fb,
+            zero_allocator=zero_allocator,
+        )
+    finally:
+        if latent is not None:
+            get_attn_tp_context().clear_attn_inputs()
+
+
+def _sglang_mono_pre_caps(attn) -> tuple[bool, bool]:
+    """Return ``(supports_local, supports_qrep)`` for SGLang's ``_mono_pre`` handoff
+    in ``forward_absorb_rocm_prepare`` (local handoff vs full-head DCP q-replicate
+    from sgl-project/sglang#53130)."""
+    cached = getattr(attn, "_k31_mono_pre_caps", None)
+    if cached is not None:
+        return cached
+    fn = getattr(attn, "forward_absorb_rocm_prepare", None)
+    local_ok, qrep_ok = False, False
+    if fn is not None:
+        try:
+            import ast
+            import inspect
+            import textwrap
+
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            reads_mono_pre = any(
+                isinstance(n, ast.Constant) and n.value == "_mono_pre"
+                for n in ast.walk(tree)
+            )
+            if reads_mono_pre:
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.If):
+                        continue
+                    test_names = {
+                        n.id for n in ast.walk(node.test) if isinstance(n, ast.Name)
+                    }
+                    if "pre" not in test_names:
+                        continue
+                    body_attrs = {
+                        n.attr
+                        for stmt in node.body
+                        for n in ast.walk(stmt)
+                        if isinstance(n, ast.Attribute)
+                    }
+                    body_names = {
+                        n.id
+                        for stmt in node.body
+                        for n in ast.walk(stmt)
+                        if isinstance(n, ast.Name)
+                    }
+                    if "pre" in body_names and "view" in body_attrs:
+                        local_ok = True
+                        if (
+                            "dcp_size" in body_attrs
+                            and "q_replicate_active" in body_names
+                        ):
+                            qrep_ok = True
+                            break
+        except (OSError, TypeError, SyntaxError):
+            local_ok, qrep_ok = False, False
+    caps = (local_ok, qrep_ok)
+    attn._k31_mono_pre_caps = caps
+    return caps
+
+
+def _sglang_mono_pre_supports_local(attn) -> bool:
+    return _sglang_mono_pre_caps(attn)[0]
+
+
+def _sglang_mono_pre_supports_qrep(attn) -> bool:
+    return _sglang_mono_pre_caps(attn)[1]
+
+
+def _mla_max_rows(qb_rows: int) -> int:
+    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
+
+    env_cap = os.environ.get("SGLANG_AMD_MONO_K31_WIDE_MLA_PRE_MAX_ROWS")
+    if env_cap:
+        return min(int(env_cap), mp.MAX_ROWS)
+    return mp.MAX_ROWS_QREP if qb_rows == mp.QB_QREP else mp.MAX_ROWS_LOCAL
+
+
+def _mla_verify_qb(layer, par) -> int | None:
+    """Target-verify ``q_b`` output width (``QB_LOCAL`` or ``QB_QREP``) that
+    ``mla_pre_wide`` can execute for ``layer``, or ``None`` if it must fall back."""
+    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
+
+    attn = layer.self_attn
+    dcp_size = getattr(attn, "dcp_size", 1)
+    qrep_verify = bool(
+        getattr(par, "dcp_enabled", False)
+        and getattr(par, "dcp_replicate_q_proj", False)
+        and dcp_size > 1
+        and not getattr(attn, "use_deep_gemm_bmm", False)
+    )
+    if qrep_verify:
+        if (
+            _sglang_mono_pre_supports_qrep(attn)
+            and getattr(attn, "num_local_heads", 0)
+            * dcp_size
+            * getattr(attn, "qk_head_dim", 0)
+            == mp.QB_QREP
+        ):
+            return mp.QB_QREP
+        return None
+    if (
+        _sglang_mono_pre_supports_local(attn)
+        and getattr(attn, "num_local_heads", 0) * getattr(attn, "qk_head_dim", 0)
+        == mp.QB_LOCAL
+    ):
+        return mp.QB_LOCAL
+    return None
+
+
+def _valid_qb_weight(w, qb_rows: int) -> bool:
+    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
+
+    return (
+        isinstance(w, torch.Tensor)
+        and w.dtype == torch.bfloat16
+        and w.is_contiguous()
+        and tuple(w.shape) == (qb_rows, mp.QL)
+    )
+
+
+def _mla_pre_fusable(layer) -> bool:
+    """Whether a DSA layer's attention projection front can run in ``mla_pre_wide``."""
+    if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_MLA_PRE", "1") != "1":
+        return False
+    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
+
+    attn = layer.self_attn
+    idx = getattr(attn, "indexer", None)
+    fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
+    if (
+        idx is None
+        or fused is None
+        or not _sglang_mono_pre_supports_local(attn)
+        or not getattr(attn, "use_dsa", False)
+        or not getattr(attn, "use_output_gate", False)
+        or getattr(attn, "q_lora_rank", None) != mp.QL
+        or getattr(attn, "kv_lora_rank", None) != mp.KV
+        or getattr(attn, "qk_rope_head_dim", None) != mp.ROPE
+        or getattr(attn, "qk_head_dim", None) != 192
+    ):
+        return False
+    mods = (
+        (fused, (mp.LATW, H)),
+        (getattr(attn, "g_proj", None), (mp.GATE, H)),
+        (getattr(idx, "wk", None), (mp.IK, H)),
+        (getattr(idx, "weights_proj", None), (mp.IW, H)),
+        (getattr(idx, "wq_b", None), (mp.IQ, mp.QL)),
+        (getattr(attn, "q_b_proj", None), (mp.QB_LOCAL, mp.QL)),
+    )
+    for mod, shp in mods:
+        w = getattr(mod, "weight", None)
+        if (
+            not isinstance(w, torch.Tensor)
+            or getattr(mod, "bias", None) is not None
+            or w.dtype != torch.bfloat16
+            or tuple(w.shape) != shp
+            or not w.is_contiguous()
+        ):
+            return False
+    for ln_name, dim in (("q_a_layernorm", mp.QL), ("kv_a_layernorm", mp.KV)):
+        ln = getattr(attn, ln_name, None)
+        nw = getattr(ln, "weight", None)
+        if (
+            not isinstance(nw, torch.Tensor)
+            or nw.dtype != torch.bfloat16
+            or tuple(nw.shape) != (dim,)
+            or not nw.is_contiguous()
+            or getattr(ln, "variance_epsilon", None) is None
+        ):
+            return False
+    return True
+
+
+class _DSALayer:
+    """A fusable DSA layer's weights as ``dsa_post`` (and optionally ``mla_pre_wide``) reads them."""
+
+    def __init__(self, backbone, i, rank):
+        layer = backbone.layers[i]
+        attn, moe = layer.self_attn, layer.mlp
+        self.i, self.layer, self.moe = i, layer, moe
+        self.nvb = layer.prev_valid_blocks
+        self.eps = layer.post_attention_layernorm.variance_epsilon
+        self.mla_pre = _mla_pre_fusable(layer)
+        self.mla_pre_qb = None
+        self.q_eps = (
+            float(attn.q_a_layernorm.variance_epsilon) if self.mla_pre else 1e-6
+        )
+        self.kv_eps = (
+            float(attn.kv_a_layernorm.variance_epsilon) if self.mla_pre else 1e-6
+        )
+        self.w = dict(
+            wo=attn.o_proj.weight,
+            cw_m=(
+                layer.mlp_res_norm.weight.float()
+                * layer.mlp_res_proj.weight.view(H).float()
+            ).contiguous(),
+            w_ln=layer.post_attention_layernorm.weight,
+            bias=moe.gate.e_score_correction_bias.float().contiguous(),
+            w_sd=moe.shared_experts.down_proj.weight,
+        )
+        self.w["wf"], self.front_rows = _front_weight(moe, rank)
+        self.shared = {t.untyped_storage().data_ptr() for t in layer.parameters()}
+
+
 class Wide:
     def __init__(self, model, rank, group, device, L=8, max_rows=None):
         from sgl_amd_mono.common import guard
@@ -534,12 +852,39 @@ class Wide:
             and i - 1 >= bb.start_layer
             and _tail_fusable(bb.layers[i - 1])
         }
+        local_dsa = {
+            i
+            for i in range(bb.start_layer, bb.end_layer)
+            if i not in cov and _dsa_fusable(bb.layers[i])
+        }
+        if group is not None and torch.distributed.is_initialized():
+            gathered = [None] * torch.distributed.get_world_size(group)
+            torch.distributed.all_gather_object(gathered, local_dsa, group=group)
+            dsa_idx = sorted(set.intersection(*gathered))
+        else:
+            dsa_idx = sorted(local_dsa)
         a0 = torch.cuda.memory_allocated()
         self.layers = {i: _Layer(bb, i, rank, cov | self.entry) for i in idx}
+        self.dsa_layers = {i: _DSALayer(bb, i, rank) for i in dsa_idx}
         a1 = torch.cuda.memory_allocated()
-        self.slots = {i: n for n, i in enumerate(idx)}  # a launch's slot in the step
+        for i in dsa_idx:
+            if i not in self.entry and (i + 1) in self.layers:
+                raise ValueError(f"non-entry DSA layer {i} precedes KDA layer {i + 1}")
+        self.slots = {
+            i: n for n, i in enumerate(idx)
+        }  # a KDA launch's slot in the step
+        self.slots_dsa = {
+            i: n for n, i in enumerate(dsa_idx)
+        }  # a DSA launch's slot in its own peer ring
+        if any(pk.mla_pre for pk in self.dsa_layers.values()):
+            from sglang.srt.runtime_context import get_parallel
+
+            par = get_parallel()
+            for pk in self.dsa_layers.values():
+                pk.mla_pre_qb = _mla_verify_qb(pk.layer, par) if pk.mla_pre else None
         caps = set(bb.dspark_layers_to_capture or ())
         self.peers, self.bufs, self.half = {}, {}, {}
+        self.peers_dsa, self.half_dsa = {}, {}
         # only the buckets this server's steps reach: each holds buffers and compiles
         self.buckets = buckets(L, max_rows)
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
@@ -554,15 +899,18 @@ class Wide:
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.cols = slice(rank * SL, (rank + 1) * SL)
         self.kda_ready = False
+        n_mla = sum(1 for pk in self.dsa_layers.values() if pk.mla_pre_qb is not None)
         _say(
-            f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {L} tokens a request, buckets {self.buckets}, "
-            f"captures {sorted(caps)}, "
+            f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {len(dsa_idx)} dsa_post layers"
+            + (f" ({dsa_idx[0]} .. {dsa_idx[-1]})" if dsa_idx else "")
+            + f", {n_mla} mla_pre_wide layers"
+            + f", {L} tokens a request, buckets {self.buckets}, captures {sorted(caps)}, "
             f"block-write {[i for i in idx if self.layers[i].write]}, tails into a run's first launch "
             f"{sorted(self.entry)}"
         )
         own, seen = {}, set()
-        for ly in self.layers.values():
-            for k, t in (*ly.w.items(), *ly.kda_w.items()):
+        for ly in (*self.layers.values(), *self.dsa_layers.values()):
+            for k, t in (*ly.w.items(), *getattr(ly, "kda_w", {}).items()):
                 st = t.untyped_storage()
                 if st.data_ptr() in ly.shared or st.data_ptr() in seen:
                     continue
@@ -578,6 +926,29 @@ class Wide:
         )
 
     # ------------------------------------------------------------ per bucket
+    def _mla_bucket_specs(self, b: int) -> dict[int, int]:
+        """Map eligible ``qb_rows -> m_mla`` launch width for wide bucket ``b``.
+
+        A bucket ``b`` can receive verify steps with ``rows <= max_rows`` whenever the
+        previous bucket is strictly below ``max_rows`` (e.g., ``L=6`` rows 30 lands in
+        bucket 48 and runs ``mla_pre_wide`` at ``m_mla=32`` while rows 36..48 fall back).
+        """
+        buckets = getattr(self, "buckets", ())
+        if b in buckets:
+            idx = buckets.index(b)
+            prev_b = buckets[idx - 1] if idx > 0 else 0
+        else:
+            prev_b = b - 1
+        specs: dict[int, int] = {}
+        for pk in self.dsa_layers.values():
+            qb = pk.mla_pre_qb
+            if qb is None:
+                continue
+            lim = _mla_max_rows(qb)
+            if prev_b < lim:
+                specs[qb] = min(b, lim)
+        return specs
+
     def _cfg(self, b):
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
         from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
@@ -603,10 +974,11 @@ class Wide:
         if b in self.bufs:
             return self.bufs[b]
         from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
         cfg = self._cfg(b)
-        half, scratch = 0, 0
+        half, half_dsa, scratch, scratch_dsa = 0, 0, 0, 0
         for pk in self.layers.values():
             v = self._variant(pk, b, L, captures)
             for cap in (
@@ -618,6 +990,10 @@ class Wide:
                     max(half, pl.peer_offsets[1]),
                     max(scratch, pl.scratch_bytes()),
                 )
+        for pk in self.dsa_layers.values():
+            pl = dp.plan(b, cfg.oproj, cfg.front, cfg.sdown, NF, pk.nvb)[0]
+            half_dsa = max(half_dsa, pl.peer_offsets[1])
+            scratch_dsa = max(scratch_dsa, pl.scratch_bytes())
         from sgl_amd_mono.common import guard
 
         self.half[b] = (
@@ -626,6 +1002,13 @@ class Wide:
         need = 2 * half + guard.FLAG_BYTES
         self.peers[b] = PeerBuffer(need, self.group, self.rank, TP, self.device)
         self.peers[b].bytes.zero_()
+        if self.dsa_layers:
+            # Dedicated peer ring for dsa_post so DSA mailbox flags never alias KDA raw BF16 payloads.
+            self.half_dsa[b] = half_dsa
+            self.peers_dsa[b] = PeerBuffer(
+                2 * half_dsa + guard.FLAG_BYTES, self.group, self.rank, TP, self.device
+            )
+            self.peers_dsa[b].bytes.zero_()
         dev, bf = self.device, torch.bfloat16
 
         def z(*shape, dt=bf):
@@ -641,6 +1024,14 @@ class Wide:
         scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)
         scr = scr_pb.bytes
         scr.zero_()
+        scr_dsa_pb = (
+            PeerBuffer(max(scratch_dsa, 256), self.group, self.rank, 1, dev)
+            if self.dsa_layers
+            else None
+        )
+        scr_dsa = scr_dsa_pb.bytes if scr_dsa_pb is not None else None
+        if scr_dsa is not None:
+            scr_dsa.zero_()
         bufs = dict(
             cfg=cfg,
             mid=z(b, SL),
@@ -659,8 +1050,19 @@ class Wide:
             acc_u=z(b, SL),
             acc_o=z(b * H),
             cnt=torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
+            cnt_dsa=(
+                torch.zeros(
+                    dp.counters(b, cfg.oproj, cfg.front, NF),
+                    dtype=torch.int32,
+                    device=dev,
+                )
+                if self.dsa_layers
+                else None
+            ),
             scratch=scr,
             scratch_pb=scr_pb,
+            scratch_dsa=scr_dsa,
+            scratch_dsa_pb=scr_dsa_pb,
             st_idx=torch.full((b // L, L), -1, dtype=torch.int32, device=dev),
             num_acc=torch.ones(b // L, dtype=torch.int32, device=dev),
             win_row=torch.full((b // L,), -1, dtype=torch.int32, device=dev),
@@ -678,6 +1080,36 @@ class Wide:
         else:
             bufs["sort"] = torch.zeros(256, dtype=torch.uint8, device=dev)
             bufs["sortv"] = None
+        from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
+
+        mla_specs = self._mla_bucket_specs(b)
+        if mla_specs:
+            max_m = max(mla_specs.values())
+            max_qb = max(mla_specs)
+            bufs["mla_specs"] = mla_specs
+            mla_state = {}
+            for qb, m_mla in mla_specs.items():
+                scr_pb = PeerBuffer(
+                    mp.scratch_layout(m_mla, qb)["nbytes"], None, 0, 1, dev
+                )
+                scr_pb.bytes.zero_()
+                mla_state[qb] = (
+                    scr_pb,
+                    scr_pb.bytes,
+                    torch.zeros(mp.counters(qb), dtype=torch.int32, device=dev),
+                )
+            bufs["mla_state"] = mla_state
+            bufs["mla_x"] = z(max_m, H)
+            bufs["mla_out"] = dict(
+                q=z(max_m * max_qb),
+                latent=z(max_m, mp.KV + mp.ROPE),
+                k_nope=z(max_m, mp.KV),
+                q_lora=z(max_m, mp.QL),
+                gate=z(max_m, mp.GATE),
+                idx_q=z(max_m, mp.IQ),
+                idx_k=z(max_m, mp.IK),
+                idx_w=z(max_m, mp.IW),
+            )
         self.bufs[b] = bufs
         _say(f"bucket {b}: peer {need / 1e6:.1f} MB, scratch {scratch / 1e6:.1f} MB")
         return bufs
@@ -752,6 +1184,83 @@ class Wide:
             sort=_launch_sort(b),
         )[0]
 
+    def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot):
+        w = pk.w
+        col0 = 2 * self.cols.start
+        rows = core.shape[0]
+        assert core.shape == (rows, KO), (core.shape, rows, KO)
+        assert bufs["core"].shape == (b, KO), bufs["core"].shape
+        assert bufs["pout"][cur].shape == (b, H), bufs["pout"][cur].shape
+        assert core.dtype == torch.bfloat16 and prefix.dtype == torch.bfloat16, (
+            core.dtype,
+            prefix.dtype,
+        )
+        if rows == b and core.stride() == (KO, 1):
+            core_ptr = core.data_ptr()
+        else:
+            bufs["core"][:rows].copy_(core)
+            if rows < b:
+                bufs["core"][rows:].zero_()
+            core_ptr = bufs["core"].data_ptr()
+        if prefix.stride() == (H, 1):
+            pre = prefix
+            pfx_bytes = pre.shape[0] * H * 2 - col0
+        else:
+            # attn_boundary.prepare already materialized the previous layer's stream on this stream.
+            pre = bufs["pout"][1 - cur]
+            pre[:rows, self.cols] = prefix[:, self.cols]
+            pfx_bytes = rows * H * 2 - col0
+        return (
+            core_ptr,
+            w["wo"].data_ptr(),
+            pre.data_ptr() + col0,
+            bufs["pout"][cur].data_ptr() + col0,
+            bufs["bank"].data_ptr(),
+            w["cw_m"].data_ptr(),
+            w["w_ln"].data_ptr(),
+            w["wf"].data_ptr(),
+            bufs["acc_o"].data_ptr(),
+            w["bias"].data_ptr(),
+            bufs["lat"].data_ptr(),
+            bufs["ids"].data_ptr(),
+            bufs["w"].data_ptr(),
+            w["w_sd"].data_ptr(),
+            bufs["sh"][cur].data_ptr(),
+            bufs["lat_p"][cur].data_ptr(),
+            bufs["logits"].data_ptr(),
+            bufs["cnt_dsa"].data_ptr(),
+            bufs["scratch_dsa"].data_ptr(),
+            self.peers_dsa[b].addresses.data_ptr(),
+            self.rank,
+            self.epoch.data_ptr(),
+            slot,
+            pfx_bytes,
+            bufs["sort"].data_ptr(),
+        )
+
+    def _dsa_variant(self, pk, b):
+        return dict(
+            nvb_m=pk.nvb,
+            nbk=8,
+            launches=len(self.dsa_layers),
+            eps=pk.eps,
+            half_bytes=self.half_dsa[b],
+            front_rows=pk.front_rows,
+            sort=_launch_sort(b),
+        )
+
+    def _build_dsa_launch(self, pk, b, cfg):
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
+
+        return dp.dsa_post(
+            b,
+            cfg.oproj,
+            cfg.front,
+            cfg.sdown,
+            NF,
+            **self._dsa_variant(pk, b),
+        )[0]
+
     def warmup(self, buckets=None):
         """Compile every non-capture variant of every bucket by launching it once on
         the real weights and dummy activations, with no KDA state (every slot -1).
@@ -807,6 +1316,109 @@ class Wide:
                     stream=torch.cuda.current_stream(),
                 )
                 n += 1
+            seen_dsa, need_dsa = set(), set()
+            for pk in self.dsa_layers.values():
+                bkey = (pk.nvb, pk.front_rows, pk.eps)
+                if bkey not in seen_dsa:
+                    seen_dsa.add(bkey)
+                    need_dsa.add(pk.i)
+            if self.group is not None and torch.distributed.is_initialized():
+                gathered = [None] * torch.distributed.get_world_size(self.group)
+                torch.distributed.all_gather_object(
+                    gathered, need_dsa, group=self.group
+                )
+                warm_ids = sorted(set().union(*gathered))
+            else:
+                warm_ids = sorted(need_dsa)
+            for idx in warm_ids:
+                pk = self.dsa_layers[idx]
+                self.epoch[0] += 1
+                self._build_dsa_launch(pk, b, bufs["cfg"])(
+                    *self._dsa_launch_args(
+                        pk,
+                        b,
+                        bufs,
+                        bufs["core"],
+                        bufs["pout"][0],
+                        1,
+                        self.slots_dsa[pk.i],
+                    ),
+                    stream=torch.cuda.current_stream(),
+                )
+                n += 1
+            from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
+
+            if "mla_out" in bufs:
+                # Keep self.epoch untouched during rank-local MLA warmup so all
+                # TP ranks stay aligned for subsequent collective launches; zero
+                # this bucket's private scratch afterwards to clear warmup tags.
+                mla_specs = bufs["mla_specs"]
+                mla_state = bufs["mla_state"]
+                warm_ep = self.epoch.clone()
+                warm_ep[0] = 0
+                dummy_qrep = None
+                seen_mla = set()
+                warmed_qbs = set()
+                for pk in self.dsa_layers.values():
+                    qb_rows = pk.mla_pre_qb
+                    if qb_rows not in mla_specs:
+                        continue
+                    m_mla = mla_specs[qb_rows]
+                    mkey = (m_mla, qb_rows, pk.q_eps, pk.kv_eps)
+                    if mkey in seen_mla:
+                        continue
+                    seen_mla.add(mkey)
+                    attn = pk.layer.self_attn
+                    idx_m = attn.indexer
+                    if qb_rows == mp.QB_QREP:
+                        cand = getattr(attn, "q_b_proj_qrep_weight", None)
+                        if _valid_qb_weight(cand, mp.QB_QREP):
+                            w_qb = cand
+                        else:
+                            if dummy_qrep is None:
+                                dummy_qrep = torch.zeros(
+                                    mp.QB_QREP, mp.QL, dtype=bf, device=dev
+                                )
+                            w_qb = dummy_qrep
+                    else:
+                        w_qb = attn.q_b_proj.weight
+                    mout = bufs["mla_out"]
+                    _, scr_mla, cnt_mla = mla_state[qb_rows]
+                    warm_ep[0] += 1
+                    mp.mla_pre_wide(
+                        m_mla,
+                        qb_rows,
+                        launches=len(self.dsa_layers),
+                        q_eps=pk.q_eps,
+                        kv_eps=pk.kv_eps,
+                    )[0](
+                        bufs["mla_x"].data_ptr(),
+                        attn.fused_qkv_a_proj_with_mqa.weight.data_ptr(),
+                        attn.g_proj.weight.data_ptr(),
+                        idx_m.wk.weight.data_ptr(),
+                        idx_m.weights_proj.weight.data_ptr(),
+                        attn.q_a_layernorm.weight.data_ptr(),
+                        attn.kv_a_layernorm.weight.data_ptr(),
+                        idx_m.wq_b.weight.data_ptr(),
+                        w_qb.data_ptr(),
+                        mout["q"].data_ptr(),
+                        mout["latent"].data_ptr(),
+                        mout["k_nope"].data_ptr(),
+                        mout["q_lora"].data_ptr(),
+                        mout["gate"].data_ptr(),
+                        mout["idx_q"].data_ptr(),
+                        mout["idx_k"].data_ptr(),
+                        mout["idx_w"].data_ptr(),
+                        cnt_mla.data_ptr(),
+                        scr_mla.data_ptr(),
+                        warm_ep.data_ptr(),
+                        self.slots_dsa[pk.i],
+                        stream=torch.cuda.current_stream(),
+                    )
+                    warmed_qbs.add(qb_rows)
+                    n += 1
+                for qb_rows in warmed_qbs:
+                    mla_state[qb_rows][1].zero_()
             torch.cuda.synchronize()
         _say(f"warmup: {n} launches compiled and run in {time.time() - t0:.0f} s")
 
@@ -945,6 +1557,157 @@ class Wide:
         assert stream is not None
         return stream
 
+    def _exit_stream(self, moe, b, rows, bufs, ping):
+        """Leave column-sharded state to a full stream for the next standard layer or final norm."""
+        stream = self._column_exit(moe, b, rows, bufs, ping)
+        if stream is None:
+            # this rank's prefix columns ride in its columns of the shared partial, so
+            # the tail's all-reduce carries them (in place: no launch reads sh after)
+            sh = bufs["sh"][ping][:rows]
+            sh[:, self.cols] += bufs["pout"][ping][:rows, self.cols]
+            stream = moe._column_split_tail(
+                bufs["lat_p"][ping][:rows], sh, None, cols=self.cols
+            )
+        return stream
+
+    def _run_mla_pre(self, pk, bufs, h, fb):
+        """Run ``mla_pre_wide`` for a fusable DSA layer; return ``(attn_pre, idx_pre)``
+        or ``None`` if this step should fall back to SGLang's standard projection front."""
+        from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
+
+        qb_want = pk.mla_pre_qb
+        mla_specs = bufs.get("mla_specs")
+        mla_state = bufs.get("mla_state")
+        if (
+            qb_want is None
+            or not mla_specs
+            or not mla_state
+            or qb_want not in mla_specs
+            or qb_want not in mla_state
+            or "mla_out" not in bufs
+            or h.ndim != 2
+            or h.shape[0] == 0
+            or h.shape[1] != H
+            or h.dtype != torch.bfloat16
+            or h.device != bufs["mla_x"].device
+        ):
+            return None
+        m_mla = mla_specs[qb_want]
+        rows = h.shape[0]
+        if rows > m_mla:
+            return None
+        attn = pk.layer.self_attn
+        q_replicate_active = (
+            attn.is_dcp_q_replicate_phase(fb)
+            and not attn.use_deep_gemm_bmm
+            and attn.w_kc_qrep is not None
+            and attn.q_b_proj_qrep_weight is not None
+        )
+        qb_rows = (
+            attn.num_local_heads * attn.dcp_size * attn.qk_head_dim
+            if q_replicate_active
+            else attn.num_local_heads * attn.qk_head_dim
+        )
+        if qb_rows != qb_want:
+            return None
+        w_qb = attn.q_b_proj_qrep_weight if q_replicate_active else attn.q_b_proj.weight
+        if not _valid_qb_weight(w_qb, qb_rows):
+            return None
+        if rows == m_mla and h.stride() == (H, 1):
+            x_ptr = h.data_ptr()
+        else:
+            bufs["mla_x"][:rows].copy_(h)
+            if rows < m_mla:
+                bufs["mla_x"][rows:m_mla].zero_()
+            x_ptr = bufs["mla_x"].data_ptr()
+        idx_m = attn.indexer
+        mout = bufs["mla_out"]
+        _, scr_mla, cnt_mla = mla_state[qb_rows]
+        mp.mla_pre_wide(
+            m_mla,
+            qb_rows,
+            launches=len(self.dsa_layers),
+            q_eps=pk.q_eps,
+            kv_eps=pk.kv_eps,
+        )[0](
+            x_ptr,
+            attn.fused_qkv_a_proj_with_mqa.weight.data_ptr(),
+            attn.g_proj.weight.data_ptr(),
+            idx_m.wk.weight.data_ptr(),
+            idx_m.weights_proj.weight.data_ptr(),
+            attn.q_a_layernorm.weight.data_ptr(),
+            attn.kv_a_layernorm.weight.data_ptr(),
+            idx_m.wq_b.weight.data_ptr(),
+            w_qb.data_ptr(),
+            mout["q"].data_ptr(),
+            mout["latent"].data_ptr(),
+            mout["k_nope"].data_ptr(),
+            mout["q_lora"].data_ptr(),
+            mout["gate"].data_ptr(),
+            mout["idx_q"].data_ptr(),
+            mout["idx_k"].data_ptr(),
+            mout["idx_w"].data_ptr(),
+            cnt_mla.data_ptr(),
+            scr_mla.data_ptr(),
+            self.epoch.data_ptr(),
+            self.slots_dsa[pk.i],
+            stream=torch.cuda.current_stream(),
+        )
+        q_view = mout["q"][: m_mla * qb_rows].view(m_mla, qb_rows)[:rows]
+        attn_pre = {
+            "q": q_view,
+            "latent": mout["latent"][:rows],
+            "k_nope": mout["k_nope"][:rows],
+            "q_lora": mout["q_lora"][:rows],
+            "gate": mout["gate"][:rows],
+            "q_nope_out": None,
+        }
+        idx_pre = {
+            "q": mout["idx_q"][:rows],
+            "k": mout["idx_k"][:rows],
+            "w": mout["idx_w"][:rows],
+        }
+        return attn_pre, idx_pre
+
+    def _dsa_step(self, pk, hidden, positions, fb, zero_allocator, b, bufs, rows, ping):
+        """One fusable DSA layer: optional ``mla_pre_wide`` + attention up to ``forward_pre_o_proj``,
+        ``dsa_post`` launch, then SGLang's routed experts onto ``lat_p[cur]``."""
+        from sglang.srt.layers.layer_boundary.residual.batch import written_residual
+
+        layer = pk.layer
+        h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
+        prefix = written_residual(fb)
+        assert prefix is not None and prefix.shape == (rows, H), (prefix, rows)
+        pre_pair = self._run_mla_pre(pk, bufs, h, fb)
+        if pre_pair is not None:
+            attn = layer.self_attn
+            attn.__dict__["_mono_pre"], attn.indexer.__dict__["_mono_pre"] = pre_pair
+            try:
+                core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+            finally:
+                attn.__dict__.pop("_mono_pre", None)
+                attn.indexer.__dict__.pop("_mono_pre", None)
+        else:
+            core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+        assert core.shape == (rows, KO), (core.shape, rows, KO)
+        cur = 1 - ping
+        self._build_dsa_launch(pk, b, bufs["cfg"])(
+            *self._dsa_launch_args(
+                pk, b, bufs, core, prefix, cur, self.slots_dsa[pk.i]
+            ),
+            stream=torch.cuda.current_stream(),
+        )
+        _routed(
+            pk.moe,
+            bufs["lat"][:rows],
+            bufs["logits"][:rows],
+            bufs["ids"][:rows],
+            bufs["w"][:rows],
+            bufs["lat_p"][cur][:rows],
+            sortv=bufs["sortv"] if rows == b else None,
+        )
+        return cur
+
     def backbone(self, built, input_ids, fb, input_embeds):
         from sglang.srt.distributed import tensor_model_parallel_all_gather
         from sglang.srt.layers.layer_boundary.residual.batch import (
@@ -987,8 +1750,41 @@ class Wide:
         i = m.start_layer
         ping = 0
         entry_prefix = None  # SGLang's prefix the next run's first launch reads (kept alive until it is enqueued)
-        bank_synced = False
+        bank_synced_nvb = 0
         while i < m.end_layer:
+            if i in self.dsa_layers:
+                res = m.attn_bank.require()
+                nvb = res.num_valid_blocks
+                if nvb > bank_synced_nvb:
+                    bufs["bank"][:rows, bank_synced_nvb:nvb] = res.block_residual[
+                        :rows, bank_synced_nvb:nvb, cols
+                    ]
+                    bank_synced_nvb = nvb
+                pk = self.dsa_layers[i]
+                assert nvb == pk.nvb, (i, nvb, pk.nvb)
+                ping = self._dsa_step(
+                    pk,
+                    hidden,
+                    built._positions,
+                    fb,
+                    zero_allocator,
+                    b,
+                    bufs,
+                    rows,
+                    ping,
+                )
+                # When i is in self.entry, the next KDA launch (i+1, t1=True) consumes
+                # pout[ping], sh[ping], and lat_p[ping] directly via entry_prefix=None
+                # (and performs DSpark capture of layer i if i is in captures).
+                entry_prefix = None
+                if i not in self.entry:
+                    hidden = set_written(
+                        self._exit_stream(pk.moe, b, rows, bufs, ping), fb
+                    )
+                    if i in captures:
+                        aux.append(m._dspark_capture_stream(i, hidden, fb))
+                i += 1
+                continue
             if i in self.entry:
                 prefix = self._tail_front(
                     m.layers[i],
@@ -1028,9 +1824,11 @@ class Wide:
             # SGLang writes bank rows only before the first run (layer 0); the launches write the later ones
             # into bufs["bank"] themselves (then gathered into SGLang's bank), so one copy a step
             nvb = res.num_valid_blocks
-            if not bank_synced:
-                bufs["bank"][:rows, :nvb] = res.block_residual[:rows, :nvb, cols]
-                bank_synced = True
+            if nvb > bank_synced_nvb:
+                bufs["bank"][:rows, bank_synced_nvb:nvb] = res.block_residual[
+                    :rows, bank_synced_nvb:nvb, cols
+                ]
+                bank_synced_nvb = nvb
             run = []
             while i in self.layers:
                 run.append(i)
@@ -1061,6 +1859,7 @@ class Wide:
                             bufs["bank"][:rows, pk.nvb].contiguous(), dim=-1
                         )
                     )
+                    bank_synced_nvb = max(bank_synced_nvb, pk.nvb + 1)
                 lat_p = bufs["lat_p"][cur]
                 _routed(
                     pk.moe,
@@ -1075,16 +1874,7 @@ class Wide:
                 ping = cur
             # leave: the last layer's MoE tail on SGLang
             last = self.layers[run[-1]]
-            sh = bufs["sh"][ping][:rows]
-            stream = self._column_exit(last.moe, b, rows, bufs, ping)
-            if stream is None:
-                # this rank's prefix columns ride in its columns of the shared partial, so
-                # the tail's all-reduce carries them (in place: no launch reads sh after)
-                sh[:, cols] += bufs["pout"][ping][:rows, cols]
-                stream = last.moe._column_split_tail(
-                    bufs["lat_p"][ping][:rows], sh, None, cols=cols
-                )
-            hidden = set_written(stream, fb)
+            hidden = set_written(self._exit_stream(last.moe, b, rows, bufs, ping), fb)
             if run[-1] in captures:
                 aux.append(m._dspark_capture_stream(run[-1], hidden, fb))
         hidden = final_norm(hidden, fb, m._final_read, capture=None, skip_empty=True)
