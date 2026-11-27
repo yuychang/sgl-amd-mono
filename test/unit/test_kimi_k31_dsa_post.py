@@ -9,7 +9,6 @@ import torch
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.kimi_k31 import wide
 from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
-from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import BK
@@ -29,19 +28,14 @@ def test_dsa_post_plan_and_tile_invariants_across_buckets(
         gu, gi, go, gf, gs = _gemms(b, L)
         assert dp.KO % go.ks == 0, (L, b, go)
         assert (dp.KO // go.ks) % BK == 0, (L, b, go)
-        for nvb in (0, 1, 8):
+        assert go.bm % go.ks == 0 and dp.SL % go.bn == 0, (L, b, go)
+        ref_peer = None
+        for nvb in (0, 1, 4, 8):
             pl, _ = dp.plan(b, go, gf, gs, wide.NF, nvb, timeline=timeline)
-            kda_pl, _, _ = lay.plan(
-                b,
-                lay.LayerCfg(gu, gi, go, gf, gs),
-                L,
-                nvb,
-                nvb,
-                wide.NF,
-                False,
-                timeline=timeline,
-            )
-            assert pl.peer_offsets[1] <= kda_pl.peer_offsets[1], (L, b, nvb)
+            if ref_peer is None:
+                ref_peer = pl.peer_offsets
+            else:
+                assert pl.peer_offsets == ref_peer, (L, b, nvb)
             assert pl.scratch_bytes() > 0
             if timeline:
                 assert "tl" in pl.scratch_offsets[0]
@@ -50,18 +44,16 @@ def test_dsa_post_plan_and_tile_invariants_across_buckets(
             assert BLOCKS - b - 1 - mf.SORT_HELPERS >= max(b, n_s), (L, b, gs)
 
 
-def test_dsa_post_and_kda_layer_fbuf_intervals_intersect() -> None:
-    """Bug regression: dsa_post's atomic-accumulated fbuf overlaps kda_layer's non-zero
-    pre_attn scratch region, so Wide must keep scratch_dsa separate from scratch."""
-    gu, gi, go, gf, gs = _gemms(16, 8)
-    dp_pl, _ = dp.plan(16, go, gf, gs, wide.NF, 1)
-    kda_pl, _, _ = lay.plan(
-        16, lay.LayerCfg(gu, gi, go, gf, gs), 8, 1, 1, wide.NF, False
-    )
-    dp_fbuf_start = dp_pl.scratch_offsets[0]["fbuf"]
-    dp_fbuf_end = dp_fbuf_start + 16 * wide.NF * 4
-    kda_pre_end = kda_pl.scratch_offsets[0]["fbuf"]
-    assert dp_fbuf_start < kda_pre_end and dp_fbuf_end > 0
+def test_dsa_post_peer_mailbox_offsets_invariant_across_nvb() -> None:
+    """Bug regression: every nvb_m sharing peers_dsa must place all peer regions and mailboxes
+    at identical byte offsets so raw logits/activations from one layer never alias another's flags."""
+    _, _, go, gf, gs = _gemms(12, 6)
+    base_offs, base_half = dp.plan(12, go, gf, gs, wide.NF, nvb_m=0, nbk=8)[
+        0
+    ].peer_offsets
+    for nvb in range(1, 9):
+        offs, half = dp.plan(12, go, gf, gs, wide.NF, nvb_m=nvb, nbk=8)[0].peer_offsets
+        assert offs == base_offs and half == base_half, (nvb, offs, base_offs)
 
 
 def test_dsa_launch_args_zero_copy_and_partial_bucket_isolation() -> None:
@@ -270,3 +262,8 @@ def test_dsa_post_factory_builds_launcher_on_cpu() -> None:
     for gf_uneven in (Gemm(64, 128, 2, 4, 56), Gemm(32, 128, 2, 4, 56)):
         with pytest.raises(AssertionError):
             dp.plan(64, go, gf_uneven, gs, wide.NF, nvb_m=1)
+
+    # o_proj tiles must satisfy go.bm % go.ks == 0 and SL % go.bn == 0.
+    for go_bad in (Gemm(16, 128, 1, 8, 3), Gemm(16, 192, 1, 8, 4)):
+        with pytest.raises(AssertionError):
+            dp.plan(16, go_bad, gf, gs, wide.NF, nvb_m=1)

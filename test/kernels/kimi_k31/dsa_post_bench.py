@@ -14,11 +14,24 @@ import os
 
 import torch
 import torch.distributed as dist
-from chain_bench import EPS, attn_res_ref
+import torch.nn.functional as F
+from chain_bench import EPS
 from gemm_coll_bench import graph_us
 from layer_bench import KO, LAT, SI, TOPK, TP, E, H, rel, situ, sort_check_aux16
 
 BF = torch.bfloat16
+
+
+def attn_res_f32_ref(prefix, bank, nvb, w_s, w_p, w_o):
+    """AttnRes + post-attn RMSNorm with FP32 scoring matching ``attnres_row``."""
+    if nvb == 0:
+        mixed = prefix
+    else:
+        rows = torch.cat([bank[..., :nvb, :], prefix.unsqueeze(-2)], dim=-2).float()
+        normed = F.rms_norm(rows, (H,), w_s.float(), EPS)
+        probs = torch.softmax(normed @ w_p.float(), dim=-1)
+        mixed = (probs.unsqueeze(-1) * rows).sum(dim=-2).to(BF)
+    return F.rms_norm(mixed.float(), (H,), w_o.float(), EPS).to(BF)
 
 
 def timeline(pl, scratch, m, rank):
@@ -196,6 +209,7 @@ def run(args, m, rank, dev, cpu):
             tk_w[i].data_ptr(),
             w_sd[i].data_ptr(),
             sh_out[i].data_ptr(),
+            moe_out[i].data_ptr(),
             logits[i].data_ptr(),
             cnt.data_ptr(),
             scratch.data_ptr(),
@@ -208,50 +222,57 @@ def run(args, m, rank, dev, cpu):
             stream=torch.cuda.current_stream(),
         )
 
+    # Precompute f32 references once, then validate every repetition before overwriting outputs.
+    refs = []
+    for i in range(nl):
+        pfx_pad = torch.zeros(m, H, dtype=BF, device=dev)
+        pfx_pad[:valid_m] = pfx_full[i]
+        o_ref = cores_all[i].float() @ wo_all[i].float().T
+        p_ref = (o_ref + pfx_pad.float()).to(BF)
+        x_ref = attn_res_f32_ref(p_ref, bank_full[i], nvm, w_s[i], w_p[i], w_ln[i])
+        logits_ref = x_ref.float() @ w_router[i].float().T
+        lat_ref = (x_ref.float() @ w_down[i].float().T).to(BF)
+        sgu_r = (
+            x_ref.float() @ w_sgu[i][rank * n_sgu : (rank + 1) * n_sgu].float().T
+        ).to(BF)
+        h_r = situ(sgu_r[:, :SI], sgu_r[:, SI:])
+        sh_ref = (h_r.float() @ w_sd[i].float().T).to(BF)
+        refs.append((p_ref, lat_ref, sh_ref, logits_ref))
+
+    e_p = e_lat = e_sh = e_lg = e_own_w = 0.0
+    own_diff = 0
+    sort_bad = 0
+    if args.sort == "sgl":
+        from layer_bench import sort_check
     for _ in range(args.reps_check):
         for mo in moe_out:
             mo.fill_(1.0)
         epoch[0] += 1
         for i in range(nl):
             call_one(i)
-    torch.cuda.synchronize()
-    dist.barrier()
+        torch.cuda.synchronize()
+        dist.barrier()
+        for i in range(nl):
+            p_ref, lat_ref, sh_ref, logits_ref = refs[i]
+            sig_own = torch.sigmoid(logits[i])
+            _, own_idx = torch.topk(sig_own + bias[i], TOPK, dim=-1)
+            own_w = sig_own.gather(-1, own_idx)
+            own_w = own_w / own_w.sum(dim=-1, keepdim=True)
 
-    # Check against f32 reference on launch 0
-    i = 0
-    pfx_pad = torch.zeros(m, H, dtype=BF, device=dev)
-    pfx_pad[:valid_m] = pfx_full[i]
-    o_ref = cores_all[i].float() @ wo_all[i].float().T
-    p_ref = (o_ref + pfx_pad.float()).to(BF)
-    x_ref = attn_res_ref(p_ref, bank_full[i], nvm, w_s[i], w_p[i], w_ln[i])
-    logits_ref = x_ref.float() @ w_router[i].float().T
-    lat_ref = (x_ref.float() @ w_down[i].float().T).to(BF)
-    sgu_r = (x_ref.float() @ w_sgu[i][rank * n_sgu : (rank + 1) * n_sgu].float().T).to(
-        BF
-    )
-    h_r = situ(sgu_r[:, :SI], sgu_r[:, SI:])
-    sh_ref = (h_r.float() @ w_sd[i].float().T).to(BF)
-
-    sig = torch.sigmoid(logits_ref)
-    _, r_idx = torch.topk(sig + bias[i], TOPK, dim=-1)
-    r_w = sig.gather(-1, r_idx)
-    r_w = r_w / r_w.sum(dim=-1, keepdim=True)
-
-    sig_own = torch.sigmoid(logits[i])
-    _, own_idx = torch.topk(sig_own + bias[i], TOPK, dim=-1)
-    own_w = sig_own.gather(-1, own_idx)
-    own_w = own_w / own_w.sum(dim=-1, keepdim=True)
-
-    e_p = rel(pout[i][:, cols], p_ref[:, cols])
-    e_lat = rel(lat_out[i], lat_ref)
-    e_sh = rel(sh_out[i], sh_ref)
-    e_lg = rel(logits[i], logits_ref)
-    e_own_w = rel(tk_w[i], own_w)
-    own_diff = int((tk_ids[i].sort(-1).values != own_idx.sort(-1).values).any(-1).sum())
-
-    sort_bad = 0
-    if args.sort == "aux16":
-        sort_bad = sort_check_aux16(m, nl, tk_ids, tk_w, moe_out, sortb, rank)
+            e_p = max(e_p, rel(pout[i][:, cols], p_ref[:, cols]))
+            e_lat = max(e_lat, rel(lat_out[i], lat_ref))
+            e_sh = max(e_sh, rel(sh_out[i], sh_ref))
+            e_lg = max(e_lg, rel(logits[i], logits_ref))
+            tk_s, tk_ord = tk_ids[i].sort(-1)
+            own_s, own_ord = own_idx.sort(-1)
+            own_diff += int((tk_s != own_s).any(-1).sum())
+            e_own_w = max(
+                e_own_w, rel(tk_w[i].gather(-1, tk_ord), own_w.gather(-1, own_ord))
+            )
+        if args.sort == "aux16":
+            sort_bad += sort_check_aux16(m, nl, tk_ids, tk_w, moe_out, sortb, rank)
+        elif args.sort == "sgl":
+            sort_bad += sort_check(m, nl, tk_ids, tk_w, lat_out, moe_out, sortb, rank)
 
     ok = (
         e_p < 2e-2
@@ -262,6 +283,9 @@ def run(args, m, rank, dev, cpu):
         and own_diff == 0
         and sort_bad == 0
     )
+    ok_t = torch.tensor([1 if ok else 0], dtype=torch.int32, device=dev)
+    dist.all_reduce(ok_t, op=dist.ReduceOp.MIN)
+    ok = bool(ok_t.item())
 
     # Time in CUDA graph with optional L2 flush
     flush = (
@@ -296,7 +320,7 @@ def run(args, m, rank, dev, cpu):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--rows", default="12,24,48")
+    p.add_argument("--rows", default=None)
     p.add_argument("--L", type=int, default=6)
     p.add_argument("--nf", type=int, default=2096)
     p.add_argument("--nbk", type=int, default=8)
@@ -304,7 +328,7 @@ def main():
     p.add_argument("--launches", type=int, default=8)
     p.add_argument("--reps-check", type=int, default=3)
     p.add_argument("--pfx-short", type=int, default=0)
-    p.add_argument("--flush", type=int, default=0)
+    p.add_argument("--flush", type=int, default=256)
     p.add_argument("--front-map", action="store_true")
     p.add_argument("--timeline", action="store_true")
     p.add_argument("--sort", default=None, choices=(None, "sgl", "aux16"))
@@ -315,7 +339,12 @@ def main():
     cpu = dist.new_group(backend="gloo")
     dev = torch.device("cuda", rank)
     all_ok = True
-    for m in (int(v) for v in args.rows.split(",")):
+    rows_list = (
+        [int(v) for v in args.rows.split(",")]
+        if args.rows is not None
+        else [2 * args.L, 4 * args.L, 8 * args.L]
+    )
+    for m in rows_list:
         all_ok &= bool(run(args, m, rank, dev, cpu))
     dist.destroy_process_group()
     raise SystemExit(0 if all_ok else 1)
