@@ -131,6 +131,10 @@ are available for A/B checks:
 
 Replicated-Q projections require SGLang's full-head `_mono_pre` handoff.
 
+The narrow MLA projection front supports DCP1 and DCP8 replicated-Q verify
+when SGLang supplies the full-head `_mono_pre` handoff. Unsupported handoffs
+fall back to SGLang without changing collective participation.
+
 Kimi-K3.1, with DFLASH (the launches read and write the ReplaySSM ring):
 
 ```bash

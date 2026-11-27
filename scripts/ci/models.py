@@ -298,6 +298,7 @@ MODELS = {
         "kernel_tests": [
             "test/kernels/test_kimi_k31_k1_ring.py",
             "test/kernels/test_kimi_k31_mla_pre_wide_replay.py",
+            "test/kernels/test_kimi_k3_mla_pre.py",
         ],
         "e2e_tests": [],
         "microbench": [

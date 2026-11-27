@@ -9,6 +9,7 @@ the MoE output) on every MoE layer. A step of R >= 2 requests runs
 between launches, and SGLang's own path for layer 0, DSA attention and each run's
 exit. Eligible DSA projection-front and post-attention stages use fused launches.
 
+The narrow DSA projection front supports DCP1 and DCP8 replicated-Q verify.
 The indexer, sparse MLA and decode context parallel (DCP) combine stay on
 SGLang's path. The fused projection front uses the `_mono_pre` handoff. Under DCP the
 attention hands o_proj the same TP-local 12-head core as without it.
