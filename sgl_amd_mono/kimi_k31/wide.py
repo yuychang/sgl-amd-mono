@@ -185,28 +185,37 @@ CFGS = {  # 8-token bucket -> (up, in_proj, o_proj, front, shared down): bm:bn:w
     ),
 }
 # Sorted (lo, hi, cfg) row-count ranges overriding CFGS where the base row tile either
-# spills past one BLOCKS (256) round or wastes a padded row tile (covers L = 5, 6, 8).
+# spills past one BLOCKS (256) round or wastes a padded row tile. Together they keep each
+# of the five tile stages at most BLOCKS tasks at every row count a bucket can take
+# (L = 5, 6, 8 up to REQ_BUCKETS[-1] requests: 9 .. 448 rows), not only TUNED_REQS' rows:
+# 256's up takes 448 tasks anywhere in 129 .. 256 rows and 384's up and shared down 336
+# in 257 .. 384, so their ranges span those whole; past 384 rows all five stages would.
 FRONT_ROW_RANGES = (
     (65, 96, "96:128:2:4:8"),
     (129, 191, "96:128:2:4:4"),
     (192, 192, "64:128:2:4:4"),
     (193, 288, "96:128:2:4:4"),
+    (385, 448, "160:128:2:4:4"),
 )
 INP_ROW_RANGES = (
     (65, 96, "96:128:2:4:4"),
     (129, 192, "192:128:4:2:4"),
     (193, 256, "128:128:2:4:2"),
+    (385, 448, "224:128:2:4:2"),
 )
+OPROJ_ROW_RANGES = ((385, 448, "128:128:2:4:1"),)
 UP_ROW_RANGES = (
     (65, 96, "96:64:2:4:8"),
     (129, 192, "96:64:2:4:8"),
-    (256, 256, "128:64:4:2:8"),
+    (193, 256, "128:64:4:2:8"),
     (257, 288, "96:64:2:4:4"),
-    (384, 384, "96:128:2:4:8"),
+    (289, 384, "96:128:2:4:8"),
+    (385, 448, "128:128:2:4:8"),
 )
 SDOWN_ROW_RANGES = (
     (257, 288, "96:128:2:4:1"),
-    (384, 384, "192:64:4:2:1"),
+    (289, 384, "192:64:4:2:1"),
+    (385, 448, "128:128:2:4:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 
@@ -246,22 +255,24 @@ def buckets(L: int = 8, max_rows: int | None = None) -> tuple:
     return tuple(b for b in bs if b <= top)
 
 
-def cfg_rows(b: int, L: int) -> tuple[str, str, str, str, str]:
-    """Return tile configs for an L-token bucket of b rows.
-
-    Picks the smallest CFGS key >= b (falling back to the largest CFGS key when b
-    exceeds it), then refines with per-range row overrides.
-    """
-    assert b % L == 0 and b // L in REQ_BUCKETS, (b, L)
+def _row_cfgs(b: int) -> tuple[str, str, str, str, str]:
+    """Tile configs for b rows: the smallest CFGS key >= b (the largest past it), refined
+    by the row ranges."""
     tuned_rows = next((k for k in _TUNED_ROW_KEYS if k >= b), _TUNED_ROW_KEYS[-1])
     up, inp, oproj, front, sdown = CFGS[tuned_rows]
     return (
         _row_override(b, UP_ROW_RANGES, up),
         _row_override(b, INP_ROW_RANGES, inp),
-        oproj,
+        _row_override(b, OPROJ_ROW_RANGES, oproj),
         _row_override(b, FRONT_ROW_RANGES, front),
         _row_override(b, SDOWN_ROW_RANGES, sdown),
     )
+
+
+def cfg_rows(b: int, L: int) -> tuple[str, str, str, str, str]:
+    """Return tile configs for an L-token bucket of b rows (they depend on b only)."""
+    assert b % L == 0 and b // L in REQ_BUCKETS, (b, L)
+    return _row_cfgs(b)
 
 
 def wide_widths(max_reqs: int = REQ_BUCKETS[-1]) -> tuple:
