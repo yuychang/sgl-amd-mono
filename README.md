@@ -119,9 +119,17 @@ SGLANG_USE_AITER=1 SGLANG_AITER_K3_OPT=1 python -m sglang.launch_server \
   --enable-amd-monokernel
 ```
 
-Kimi-K3.1's wide DSA post-attention fusion is enabled when its shape and model
-contracts are supported. Set the plugin-owned
-`SGLANG_AMD_MONO_K31_WIDE_DSA_POST=0` to compare with the SGLang fallback.
+Kimi-K3.1's wide DSA projection-front and post-attention fusions are enabled
+when their shape and model contracts are supported. These plugin-owned controls
+are available for A/B checks:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SGLANG_AMD_MONO_K31_WIDE_DSA_POST` | `1` | Set `0` to use SGLang's post-attention path |
+| `SGLANG_AMD_MONO_K31_WIDE_MLA_PRE` | `1` | Set `0` to use SGLang's projection front |
+| `SGLANG_AMD_MONO_K31_WIDE_MLA_PRE_MAX_ROWS` | `32` | Maximum eligible rows, constrained to `1` through `64` |
+
+Replicated-Q projections require SGLang's full-head `_mono_pre` handoff.
 
 Kimi-K3.1, with DFLASH (the launches read and write the ReplaySSM ring):
 
