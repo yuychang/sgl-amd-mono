@@ -278,12 +278,14 @@ def wide_widths(max_reqs: int = REQ_BUCKETS[-1]) -> tuple:
         for r in range(max(2, lo + 1), top + 1)
         if L * r > NARROW
     }
-    # the binding serves a width at every L it is a multiple of: drop one another L
-    # reads as more requests than the largest bucket holds (8-token 320 rows would be
-    # 64 requests at 5 tokens, 6-token 300 rows 60)
+    # the binding serves a width at every L it is a multiple of; drop any width
+    # another L reads outside (lo, top] (8-token 320 rows would be 64 requests at
+    # 5 tokens, 6-token 300 rows 60)
     return tuple(
         sorted(
-            w for w in widths if all(w // L <= top for L in SUPPORTED_L if w % L == 0)
+            w
+            for w in widths
+            if all(lo < w // L <= top for L in SUPPORTED_L if w % L == 0)
         )
     )
 

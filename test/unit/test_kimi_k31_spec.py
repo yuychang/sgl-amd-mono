@@ -40,6 +40,58 @@ def test_every_wide_width_has_a_bucket_at_each_draft_length():
                 assert w // L <= top, (w, L)
 
 
+def test_an_override_keeps_its_cut_at_every_draft_length(monkeypatch):
+    """A shared wide graph key must clear the override's lower cutoff at every draft length."""
+    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", value="128,256,384")
+    lo = max(r for r in wide.REQ_BUCKETS if r < 16)
+    widths = wide.wide_widths()
+    for w in widths:
+        for L in wide.SUPPORTED_L:
+            if w % L == 0:
+                assert lo < w // L <= 48, (w, L)
+    assert 96 not in widths and 120 in widths
+
+
+def test_kv_offload_is_accepted_for_hicache_only(monkeypatch):
+    monkeypatch.setattr(
+        target=k31.k3, name="_config_disable_reasons", value=lambda cfg, hf_config: []
+    )
+    monkeypatch.delenv(name="SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", raising=False)
+    hf_config = SimpleNamespace(dsa_config={"index_topk": 2048})
+    off = dict(
+        enable_lmcache=False,
+        enable_flexkv=False,
+        disaggregation_decode_enable_offload_kvcache=False,
+    )
+    cfg = dict(
+        enable_hierarchical_cache=True,
+        dcp_size=8,
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        speculative_num_draft_tokens=6,
+        **off,
+    )
+    assert k31.Feature.KV_OFFLOAD in k31.SPEC.features
+    assert (
+        k31.SPEC.config_disable_reasons(cfg=SimpleNamespace(**cfg), hf_config=hf_config)
+        == []
+    )
+    for flag in off:
+        reasons = k31.SPEC.config_disable_reasons(
+            cfg=SimpleNamespace(
+                **{**cfg, "enable_hierarchical_cache": False, flag: True}
+            ),
+            hf_config=hf_config,
+        )
+        assert len(reasons) == 1 and "HiCache" in reasons[0], (flag, reasons)
+    # host-only checkpoints ring ReplaySSM state by request row, not by mamba slot
+    monkeypatch.setenv(name="SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", value="1")
+    reasons = k31.SPEC.config_disable_reasons(
+        cfg=SimpleNamespace(**cfg), hf_config=hf_config
+    )
+    assert len(reasons) == 1 and "mamba slot" in reasons[0], reasons
+
+
 def test_the_launches_name_their_server_args():
     server_args = k31.SPEC.requires.server_args
     assert server_args["enable_linear_replayssm_spec"] == frozenset({True})
