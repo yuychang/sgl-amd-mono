@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kernel-only time of the Kimi-K3 layer launch (K2) at TP8, synthetic weights.
 
-    torchrun --nproc-per-node 8 test/kernels/kimi_k3/time_k2.py --rows 6 --flush 1024
+    torchrun --nproc-per-node 8 test/kernels/kimi_k3/time_k2.py --rows 8 --guint 1 --flush 1024
+
+Kimi K3.1 AgentX C8 uses interleaved gate/up weights and scales (``--guint 1``).
+The layout applies to every arm. The K2 launch still quantizes activations to MXFP4.
 
 Each iteration bumps the step epoch, optionally writes a ``--flush`` MB buffer
 first (1024 evicts L2 and MALL: serving reads a layer's weights cold), and times
-one eager launch with events. Prints every rank's median and the max over ranks
+one graph replay with events. Prints every rank's median and the max over ranks
 (the step waits for the slowest rank).
 """
 
@@ -49,6 +52,14 @@ def sync_graph(rank, cpu, dev, epoch):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=8)
+    ap.add_argument(
+        "--guint",
+        type=int,
+        choices=(0, 1),
+        default=int(os.environ.get("AITER_SITUV2_A8W4") == "1"),
+        help="w13 and scale layout: 1 interleaved (C8), 0 separated. "
+        "Defaults to 1 when AITER_SITUV2_A8W4=1, otherwise 0.",
+    )
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument(
         "--flush",
@@ -102,10 +113,11 @@ def main():
         help="dir: a timeline build, its last dumps saved as r<rank>_<i>.pt",
     )
     args = ap.parse_args()
+    args.guint = bool(args.guint)
     check_common.ROWS = args.rows
+    rank, dev, cpu = check_common.setup(a8w4=args.guint)
     import check_k2  # noqa: E402 -- reads ROWS at import
 
-    rank, dev, cpu = check_common.setup()
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.common.peer import PeerBuffer
     from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
@@ -118,7 +130,7 @@ def main():
     epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
     epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
     scratch = torch.zeros(k2.scratch_alloc_bytes(), dtype=torch.uint8, device=dev)
-    w = check_common.moe_weights(rank, dev, guint=False)
+    w = check_common.moe_weights(rank, dev, guint=args.guint)
     w.update(check_k2.layer_weights(rank, dev))
 
     def lifted(n):
@@ -159,7 +171,7 @@ def main():
             epoch=epoch,
             rank=rank,
             layer=1,
-            guint=False,
+            guint=args.guint,
             fold=bool(args.fold),
             tl=tl,
             opt=k2.K2_OPT if args.opt < 0 else args.opt,
@@ -174,6 +186,8 @@ def main():
     epoch[0].add_(1)
     launch()  # compile, outside any capture
     torch.cuda.synchronize()
+    if rank == 0:
+        print(f"K2 build: {keys[0]}", flush=True)
     pre, g = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
     with torch.cuda.graph(pre):
         if args.flush:
@@ -260,13 +274,15 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
         def launch(wa=wa, opt=opt, tl=tl, probe=bool(f[2]), slot=1 + i, xp=f[3]):
             return check_k2.run(
                 k2, wa, scratch, reset=False, peers=peers, epoch=epoch, rank=rank,
-                layer=slot, guint=False, fold=bool(args.fold), tl=tl, opt=opt, probe=probe,
+                layer=slot, guint=args.guint, fold=bool(args.fold), tl=tl, opt=opt, probe=probe,
                 xp=xp,
             )[2]  # fmt: skip
 
         epoch[0].add_(1)
         key = launch()  # compile, outside any capture
         torch.cuda.synchronize()
+        if rank == 0:
+            print(f"arm {spec} K2 build: {key}", flush=True)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             if args.sync != 2:

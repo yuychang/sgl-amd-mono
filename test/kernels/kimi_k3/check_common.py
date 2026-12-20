@@ -155,12 +155,12 @@ def moe_reference(x, w, rank):
     return all_reduce_fp32(shared)
 
 
-def setup(port_offset: int = 0):
+def setup(port_offset: int = 0, *, a8w4: bool = False):
     """This rank's device and the gloo group the peer handshake needs."""
     # The launch quantizes the latent and SiTUv2 output to MXFP4. Current aiter
     # defaults SiTUv2 to bf16 activations, so pin its A4W4 reference.
-    os.environ["AITER_SITUV2_A4W4"] = "1"
-    os.environ["AITER_SITUV2_A8W4"] = "0"
+    os.environ["AITER_SITUV2_A4W4"] = "0" if a8w4 else "1"
+    os.environ["AITER_SITUV2_A8W4"] = "1" if a8w4 else "0"
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl")
