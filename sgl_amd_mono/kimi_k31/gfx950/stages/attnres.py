@@ -16,7 +16,7 @@ the reference squares; the difference is below bf16 output rounding).
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import (
@@ -158,6 +158,16 @@ def attnres_row(
     ]
     cws = [cwv[k][e] for k in range(2) for e in range(4)]
 
+    def norm_w():
+        return fx.Vector(
+            bo.buffer_load(
+                rsrc(w_o), (rank * sl + 8 * q) // 2, vec_width=4, dtype=T.i32
+            )
+        )
+
+    ahead = bool(c.get("w_ahead"))
+    wv = norm_w() if const_expr(ahead) else None
+
     def dot(a, b):
         s = a[0] * b[0]
         for e in range_constexpr(1, 8):
@@ -193,6 +203,9 @@ def attnres_row(
         tot = wave_sum(live.select(vals[j], z))
         if lane == 0:
             fx.ptr_store(tot, red + wave * nv + j)
+    if const_expr(ahead):
+        # in before the push: past the branch that pushes, a wait for wv is a wait for the pushes too
+        rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
 
     def push():
@@ -280,9 +293,8 @@ def attnres_row(
             t = t if r == s else t + t
             ssm = t if ssm is None else ssm + t
     inv_o = hw_rsq(ssm * (1.0 / h) + eps_o)
-    wv = fx.Vector(
-        bo.buffer_load(rsrc(w_o), (rank * sl + 8 * q) // 2, vec_width=4, dtype=T.i32)
-    )
+    if const_expr(not ahead):
+        wv = norm_w()
     ws = [x for e in range(4) for x in bf2_f32(wv[e])]
     out, mix = [], []
     for e in range_constexpr(8):

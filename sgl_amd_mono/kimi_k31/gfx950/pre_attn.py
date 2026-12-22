@@ -417,6 +417,21 @@ def _lred(c, row, m, shs, wn=None):
     tid = c["tid"]
     rank = c["rank"]
     lane = tid % 64
+
+    def norm_w(q):
+        wr = rsrc(wn)
+        return [
+            fx.Vector(
+                bo.buffer_load(
+                    wr, rank * LSL + 8 * q + 4 * h, vec_width=4, dtype=T.f32
+                )
+            )
+            for h in range(2)
+        ]
+
+    ahead = wn is not None and bool(c.get("w_ahead"))  # OPT_NORM_AHEAD
+    if const_expr(ahead):
+        wv = norm_w(fx.min(tid, LSL // 8 - 1))
     if tid < TP:
         c["poll"]([(c["rsf_own"], tid * m + row, 1)])
     gpu.barrier()
@@ -434,16 +449,8 @@ def _lred(c, row, m, shs, wn=None):
             part = part + x * x
         ss = wave_sum(live.select(part, fx.Float32(0.0)))
         if const_expr(wn is not None):
-            wr = rsrc(wn)
-            wv = [
-                fx.Vector(
-                    bo.buffer_load(
-                        wr, rank * LSL + 8 * q + 4 * h, vec_width=4, dtype=T.f32
-                    )
-                )
-                for h in range(2)
-            ]
-            wl = [wv[e // 4][e % 4] for e in range(8)]
+            w = wv if const_expr(ahead) else norm_w(q)
+            wl = [w[e // 4][e % 4] for e in range(8)]
             words = [
                 bf16_pair(vb[2 * k] * wl[2 * k], vb[2 * k + 1] * wl[2 * k + 1]).bitcast(
                     fx.Int32

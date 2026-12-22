@@ -69,6 +69,10 @@ OPT_POLL_FENCE = 1 << 24
 OPT_POLL_APART = 1 << 25
 # OPT_IP_REG's x straight from memory into LDS where it took two rounds of register loads (17 .. 32 rows)
 OPT_X_DIRECT = 1 << 26
+# norm weights read before they are needed: a seam's with its row, not after the exchange, where every wave waited for
+# the read and the pushing wave for its pushes' acknowledgements too (kda_layer and dsa_post); the MoE tail's latent norm
+# before the row's flags, not after its sum (kda_layer)
+OPT_NORM_AHEAD = 1 << 28
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -96,4 +100,5 @@ OFF_OPT = (
     | OPT_POLL_FENCE
     | OPT_POLL_APART
     | OPT_X_DIRECT
+    | OPT_NORM_AHEAD
 )
