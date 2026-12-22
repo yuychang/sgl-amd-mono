@@ -20,13 +20,15 @@ format does. Hand-offs are quads (three words, the tag), one 16-byte store each;
 both regions is written and read in every launch.
 """
 
+import struct
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import math as fmath
-from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
@@ -48,6 +50,7 @@ from sgl_amd_mono.common.ops import (
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
 from sgl_amd_mono.kimi_k3.gfx950.attention.index_split import (
+    NO_POS,
     _gload4,
     _lds_barrier,
     _poll_quads,
@@ -127,6 +130,14 @@ def _f32(w):
     return fx.Int32(w).bitcast(fx.Float32)
 
 
+def _mark(c, k):
+    stamp(c["on"], c["tls"], c["tid"], c["mark0"] + k)
+
+
+def _ld_f32(ptr):
+    return _f32(fx.ptr_load(ptr))
+
+
 def _fp8x4_scaled(word, scale):
     """Four E4M3 bytes times an f32, rounded to bf16: two words."""
     out = []
@@ -141,15 +152,50 @@ def _fp8x4_scaled(word, scale):
 
 
 # ---------------------------------------------------------------- the splits
+def _slot_listed(c, key):
+    """The KV slot of the split's key ``key``, -1 for none, from the list a launch before this
+    one wrote."""
+    return ld_i32(c["args"]["idx"], c["row"] * TOPK + c["split"] * KEYS + key)
+
+
 @flyc.jit
-def stage_gather(c):
+def _slot_handed(c, key, tag):
+    """The same from the position the row's head hands out in this launch (``index_split``),
+    through the request's page table; the slots also go to ``args["slots_out"]``."""
+    a, lane = c["args"], c["lane"]
+    at = c["row"] * THREADS + c["split"] * (KEYS // 4) + key // 4
+    w = _poll_quads(c["positions"], [at], tag, CM_DEV)
+    U = fx.Uint32
+    four = [
+        w[0],
+        fx.Int32(U(w[0]) >> U(24)) | (w[1] << 8),
+        fx.Int32(U(w[1]) >> U(16)) | (w[2] << 16),
+        fx.Int32(U(w[2]) >> U(8)),
+    ]
+    pos, e = four[3], key % 4
+    for i in range_constexpr(3):
+        pos = (e == i).select(four[i], pos)
+    pos = pos & NO_POS
+    some = pos != NO_POS
+    page = ld_i32(a["table"], some.select(pos >> 6, fx.Int32(0)))
+    slot = some.select((page << 6) | (pos & 63), fx.Int32(-1))
+    if lane % 8 == 0:
+        bo.buffer_store(
+            slot, rsrc(a["slots_out"]), c["row"] * TOPK + c["split"] * KEYS + key
+        )
+    return slot
+
+
+@flyc.jit
+def stage_gather(c, tag):
     """The split's 64 KV rows and the row's 12 queries -> LDS, bf16. A wave takes 8 rows, eight
     lanes a row: lane l of a row its 16-byte chunks l, l + 8, l + 16, l + 24 (one a scale group),
     the scales and RoPE chunk l."""
     a, tid, lane, wave = c["args"], c["tid"], c["lane"], c["wave"]
     key, l8 = wave * 8 + lane // 8, lane % 8
-    slot = ld_i32(a["idx"], c["row"] * TOPK + c["split"] * KEYS + key)
-    # behind the slot, ahead of the rows: neither waits for the other
+    if const_expr(c["positions"] is None):
+        # ahead of the queries, which nothing waits for before the rows are here
+        slot = _slot_listed(c, key)
     qe = [fx.min(tid + THREADS * i, HEADS * LAT // 8 - 1) for i in range(2)]
     re = fx.min(tid, HEADS * ROPE // 8 - 1)
     row = fx.Int64(c["row"])
@@ -164,9 +210,11 @@ def stage_gather(c):
         a["qr"] + row * a["qr_row"] + fx.Int64(re // (ROPE // 8)) * a["qr_head"]
         + fx.Int64((re % (ROPE // 8)) * 16)
     )  # fmt: skip
+    if const_expr(c["positions"] is not None):
+        slot = _slot_handed(c, key, tag)
     live = slot >= 0
     base = a["kv"] + fx.Int64(live.select(slot, fx.Int32(0))) * KV_BYTES
-    stamp(c["on"], c["tls"], tid, 1)
+    _mark(c, 1)
     fp8 = [_gload4(base + fx.Int64((l8 + 8 * j) * 16)) for j in range(4)]
     scales = _gload4(base + fx.Int64(LAT))
     rope = _gload4(base + fx.Int64(LAT + 16) + fx.Int64(l8 * 16))
@@ -211,7 +259,7 @@ def stage_scores(c):
         x = _v4i(c["kt"] + (key * KS + k)).bitcast(fx.BFloat16)
         y = _v4i(c["q"] + (head * QS + k)).bitcast(fx.BFloat16)
         acc = mfma_bf16(x, y, acc)
-    fx.ptr_store(acc, c["red"] + (wave * 64 + lane) * 4)
+    fx.ptr_store(acc.bitcast(fx.Int32), c["red"] + (wave * 64 + lane) * 4)
     _lds_barrier()
 
 
@@ -224,7 +272,7 @@ def stage_softmax(c):
     for h0 in range_constexpr(0, HEADS, WAVES):
         head = wave + h0
         at = (r16 // 4 * 16 + fx.min(head, HEADS - 1)) * 4 + r16 % 4
-        raw = fx.ptr_load(c["red"] + (tile * 256 + at)) + fx.ptr_load(
+        raw = _ld_f32(c["red"] + (tile * 256 + at)) + _ld_f32(
             c["red"] + ((tile + 4) * 256 + at)
         )
         score = live.select(raw * c["qk_scale"], fx.Float32(NEG))
@@ -246,18 +294,13 @@ def stage_softmax(c):
                 )
             if lane == 0:
                 some = total > 0.0
-                fx.ptr_store(
-                    fx.Float32(1.0) / fx.max(total, fx.Float32(1.0e-30)),
-                    c["stat"] + head,
+                inv = fx.Float32(1.0) / fx.max(total, fx.Float32(1.0e-30))
+                lse = some.select(
+                    fmath.log2(fx.max(total, fx.Float32(1.0e-30))) + m, fx.Float32(NEG)
                 )
-                fx.ptr_store(
-                    some.select(
-                        fmath.log2(fx.max(total, fx.Float32(1.0e-30))) + m,
-                        fx.Float32(NEG),
-                    ),
-                    c["stat"] + (HEADS + head),
-                )
-                fx.ptr_store(alpha, c["stat"] + (2 * HEADS + head))
+                fx.ptr_store(_bits(inv), c["stat"] + head)
+                fx.ptr_store(_bits(lse), c["stat"] + (HEADS + head))
+                fx.ptr_store(_bits(alpha), c["stat"] + (2 * HEADS + head))
     _lds_barrier()
 
 
@@ -288,9 +331,7 @@ def stage_values(c, tag):
             accs[n] = mfma_bf16(p, _ints(words).bitcast(fx.BFloat16), accs[n])
         if u == 0:
             alpha = [
-                fx.ptr_load(
-                    c["stat"] + (2 * HEADS + fx.min(g, HEADS // 4 - 1) * 4 + e)
-                )
+                _ld_f32(c["stat"] + (2 * HEADS + fx.min(g, HEADS // 4 - 1) * 4 + e))
                 for e in range(4)
             ]
             accs = [
@@ -302,10 +343,10 @@ def stage_values(c, tag):
     if g < HEADS // 4:
         words = []
         for e in range_constexpr(4):
-            inv = fx.ptr_load(c["stat"] + (g * 4 + e))
+            inv = _ld_f32(c["stat"] + (g * 4 + e))
             v = [accs[n][e] * inv for n in range(4)]
             words += [_bits(bf16_pair(v[0], v[1])), _bits(bf16_pair(v[2], v[3]))]
-        words.append(_bits(fx.ptr_load(c["stat"] + (HEADS + g * 4 + l16 % 4))))
+        words.append(fx.ptr_load(c["stat"] + (HEADS + g * 4 + l16 % 4)))
         merge = (c["row"] * WAVES + wave) * (HEADS // 4) + g
         for q in range_constexpr(3):
             at = part_quad(merge, c["split"], l16, q)
@@ -327,26 +368,26 @@ def stage_merge(c, tag):
     w = _poll_quads(
         c["part"], [part_quad(b, s0 + i, col, q) for i in range(SPW)], tag, CM_DEV
     )
-    stamp(c["on"], c["tls"], tid, 6)
+    _mark(c, 6)
     # the last quad's third word: the lse of head col % 4
     if (lane >= 32) & (lane < 36):
         for i in range_constexpr(SPW):
-            fx.ptr_store(_f32(w[3 * i + 2]), c["sc"] + (col * SPLITS + s0 + i))
+            fx.ptr_store(w[3 * i + 2], c["sc"] + (col * SPLITS + s0 + i))
     _lds_barrier()
     if wave < 2:
         mine = c["sc"] + ((wave * 2 + lane // 32) * SPLITS + lane % 32)
-        lse = fx.ptr_load(mine)
+        lse = _ld_f32(mine)
         top = butterfly(lse, HALF, fx.max)
         mass = butterfly(hw_exp2(lse - top), HALF)
         scale = hw_exp2(lse - top - fmath.log2(fx.max(mass, fx.Float32(1.0e-30))))
-        fx.ptr_store(scale, mine)
+        fx.ptr_store(_bits(scale), mine)
     _lds_barrier()
     # word j of quad q: head (3 q + j) // 2 of the four, column pair (3 q + j) % 2
     sums = [fx.Float32(0.0) for _ in range(6)]
     for j in range_constexpr(3):
         head = fx.min((3 * q + j) // 2, 3)
         for i in range_constexpr(SPW):
-            sc = fx.ptr_load(c["sc"] + (head * SPLITS + s0 + i))
+            sc = _ld_f32(c["sc"] + (head * SPLITS + s0 + i))
             sums[2 * j] = sums[2 * j] + bf_lo(w[3 * i + j]) * sc
             sums[2 * j + 1] = sums[2 * j + 1] + bf_hi(w[3 * i + j]) * sc
     # in the KV rows' place, which the attention is done with
@@ -376,7 +417,7 @@ def stage_merge(c, tag):
             tag,
             CM_DEV,
         )
-    stamp(c["on"], c["tls"], tid, 7)
+    _mark(c, 7)
 
 
 # ---------------------------------------------------------------- w_vc and the gate
@@ -408,7 +449,7 @@ def stage_absorb(c, tag):
 
     es = [tid + THREADS * i for i in range(2)]
     w = _poll_quads(c["x"], [x_quad(head, 0, 0, e) for e in es], tag, CM_DEV)
-    stamp(c["on"], c["tls"], tid, 8)
+    _mark(c, 8)
     for i in range_constexpr(2):
         # quad (row, 64 columns, 4 columns)
         row, quad = es[i] // (WAVES * 16), es[i] % (WAVES * 16)
@@ -419,7 +460,7 @@ def stage_absorb(c, tag):
     for q in range_constexpr(4):
         x = _v4i(c["xl"] + (token * XS + (k + 32 * q) // 2)).bitcast(fx.BFloat16)
         acc = mfma_bf16(ops[q].bitcast(fx.BFloat16), x, acc)
-    fx.ptr_store(acc, c["red"] + (wave * 64 + lane) * 4)
+    fx.ptr_store(acc.bitcast(fx.Int32), c["red"] + (wave * 64 + lane) * 4)
     _lds_barrier()
     if tid < pairs:
         ys = []
@@ -428,7 +469,7 @@ def stage_absorb(c, tag):
             at = (col % 16 // 4 * 16 + r) * 4 + col % 4
             tot = fx.Float32(0.0)
             for ch in range_constexpr(4):
-                tot = tot + fx.ptr_load(c["red"] + ((col // 16 * 4 + ch) * 256 + at))
+                tot = tot + _ld_f32(c["red"] + ((col // 16 * 4 + ch) * 256 + at))
             gv = bf_hi(gate) if e else bf_lo(gate)
             ys.append(bf16_round(tot) * bf16_round(sigmoid(gv)))
         bo.buffer_store(
@@ -437,6 +478,40 @@ def stage_absorb(c, tag):
 
 
 # ---------------------------------------------------------------- the launch
+def context(
+    lds, args, *, tid, bid, qk_scale, scratch, on, tls, positions=None, mark0=0
+):
+    """The stages' names for this thread. ``lds``: name -> i32 pointer. ``positions``: where
+    the row's head hands the selected positions out (``_slot_handed``); ``mark0``: the first of the
+    timeline's points that are this part's."""
+    return {
+        "tid": tid, "lane": tid % 64, "wave": tid // 64, "bid": bid, "row": bid % ROWS,
+        "split": bid // ROWS, "on": on, "tls": tls, "mark0": mark0,
+        "qk_scale": qk_scale.bitcast(fx.Float32), "part": scratch,
+        "x": scratch + fx.Int64(PART_QUADS * 16), "positions": positions, **lds,
+        "args": args,
+    }  # fmt: skip
+
+
+@flyc.jit
+def run(c, tag):
+    """Everything from the slots to the core."""
+    bid = c["bid"]
+    stage_gather(c, tag)
+    _mark(c, 2)
+    stage_scores(c)
+    _mark(c, 3)
+    stage_softmax(c)
+    _mark(c, 4)
+    stage_values(c, tag)
+    _mark(c, 5)
+    if bid < MERGES:
+        stage_merge(c, tag)
+    elif bid < MERGES + UV_TASKS:
+        stage_absorb(c, tag)
+    _mark(c, 9)
+
+
 def build(key: SparseCoreBuild):
     if key in _BUILDS:
         return _BUILDS[key]
@@ -448,11 +523,11 @@ def build(key: SparseCoreBuild):
     class Smem:
         q: fx.Array[fx.Int32, HEADS * QS, 16]
         kt: fx.Array[fx.Int32, KEYS * KS, 16]
-        red: fx.Array[fx.Float32, WAVES * 256, 16]
+        red: fx.Array[fx.Int32, WAVES * 256, 16]
         p: fx.Array[fx.Int32, HEADS * KEYS // 2, 16]
-        stat: fx.Array[fx.Float32, 3 * HEADS, 16]
+        stat: fx.Array[fx.Int32, 3 * HEADS, 16]
         ok: fx.Array[fx.Int32, KEYS, 16]
-        sc: fx.Array[fx.Float32, 4 * SPLITS, 16]
+        sc: fx.Array[fx.Int32, 4 * SPLITS, 16]
         xl: fx.Array[fx.Int32, ROWS * XS, 16]
         tls: fx.Array[fx.Int64, TL_POINTS if key.timeline else 1, 16]
 
@@ -481,32 +556,19 @@ def build(key: SparseCoreBuild):
             on, tls = key.timeline, lds.tls.ptr
             stamp_begin(on, tls, tid, TL_POINTS)
             tag = (uniform(ld_i32(epoch, 0)) << 11) | ((layer & 127) << 4) | 8
-            c = {
-                "tid": tid, "lane": tid % 64, "wave": tid // 64, "bid": bid,
-                "row": bid % ROWS, "split": bid // ROWS, "on": on, "tls": tls,
-                "qk_scale": qk_scale.bitcast(fx.Float32), "part": scratch,
-                "x": scratch + fx.Int64(PART_QUADS * 16),
-                "q": lds.q.ptr, "kt": lds.kt.ptr, "red": lds.red.ptr, "p": lds.p.ptr,
-                "stat": lds.stat.ptr, "ok": lds.ok.ptr, "sc": lds.sc.ptr, "xl": lds.xl.ptr,
-                "args": {
+            c = context(
+                {
+                    "q": lds.q.ptr, "kt": lds.kt.ptr, "red": lds.red.ptr, "p": lds.p.ptr,
+                    "stat": lds.stat.ptr, "ok": lds.ok.ptr, "sc": lds.sc.ptr, "xl": lds.xl.ptr,
+                },
+                {
                     "qn": qn, "qn_row": qn_row, "qn_head": qn_head, "qr": qr, "qr_row": qr_row,
                     "qr_head": qr_head, "kv": kv, "idx": idx, "wv": wv, "gate": gate,
                     "gate_row": gate_row, "out": out,
                 },
-            }  # fmt: skip
-            stage_gather(c)
-            stamp(on, tls, tid, 2)
-            stage_scores(c)
-            stamp(on, tls, tid, 3)
-            stage_softmax(c)
-            stamp(on, tls, tid, 4)
-            stage_values(c, tag)
-            stamp(on, tls, tid, 5)
-            if bid < MERGES:
-                stage_merge(c, tag)
-            elif bid < MERGES + UV_TASKS:
-                stage_absorb(c, tag)
-            stamp(on, tls, tid, 9)
+                tid=tid, bid=bid, qk_scale=qk_scale, scratch=scratch, on=on, tls=tls,
+            )  # fmt: skip
+            run(c, tag)
             stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
     @flyc.jit
@@ -526,6 +588,31 @@ def build(key: SparseCoreBuild):
     return launch
 
 
+def scale_bits(sm_scale) -> int:
+    """The scores' factor, softmax base 2, as an f32's bits."""
+    return struct.unpack("<i", struct.pack("<f", float(sm_scale) * LOG2E))[0]
+
+
+def check_operands(q_nope, q_rope, kv, w_vc, gate, out) -> None:
+    import torch
+
+    bf16 = torch.bfloat16
+    for t, shape in (
+        (q_nope, (ROWS, HEADS, LAT)), (q_rope, (ROWS, HEADS, ROPE)), (w_vc, (HEADS, LAT, VDIM)),
+        (gate, (ROWS, HEADS * VDIM)), (out, (ROWS, HEADS * VDIM)),
+    ):  # fmt: skip
+        assert t.dtype == bf16 and tuple(t.shape) == shape, (t.dtype, tuple(t.shape), shape)
+    for q in (q_nope, q_rope):
+        assert q.stride(2) == 1 and all(
+            (q.data_ptr() + 2 * o) % 16 == 0 for o in (0, q.stride(0), q.stride(1))
+        ), (q.stride(), q.data_ptr() % 16)
+    assert kv.shape[-1] == KV_BYTES and kv.stride(0) == KV_BYTES and kv.stride(-1) == 1
+    assert kv.element_size() == 1 and kv.data_ptr() % 16 == 0
+    assert w_vc.transpose(1, 2).is_contiguous() and w_vc.data_ptr() % 16 == 0
+    assert out.is_contiguous() and gate.stride(1) == 1
+    assert gate.data_ptr() % 4 == 0 and gate.stride(0) % 2 == 0
+
+
 def sparse_core_launch(
     key: SparseCoreBuild, *, q_nope, q_rope, kv, slots, w_vc, gate, out, sm_scale, scratch,
     peers, rank, epoch, layer, tl=None,
@@ -534,33 +621,17 @@ def sparse_core_launch(
     [slots, .., 656] FP8 rows, slots [8, 2048] int32 (-1: none), w_vc [12, 512, 128] bf16 with K
     unit-stride (SGLang's transpose), gate [8, 1536] bf16, out [8, 1536] bf16. ``scratch``:
     ``scratch_bytes()`` of this GPU's uncached memory, the launch's own."""
-    import struct
-
     import torch
 
-    bf16 = torch.bfloat16
-    for t, dtype, shape in (
-        (q_nope, bf16, (ROWS, HEADS, LAT)), (q_rope, bf16, (ROWS, HEADS, ROPE)),
-        (slots, torch.int32, (ROWS, TOPK)), (w_vc, bf16, (HEADS, LAT, VDIM)),
-        (gate, bf16, (ROWS, HEADS * VDIM)), (out, bf16, (ROWS, HEADS * VDIM)),
-    ):  # fmt: skip
-        assert t.dtype == dtype and tuple(t.shape) == shape, (t.dtype, tuple(t.shape), shape)
-    for q in (q_nope, q_rope):
-        assert q.stride(2) == 1 and all(
-            (q.data_ptr() + 2 * o) % 16 == 0 for o in (0, q.stride(0), q.stride(1))
-        ), (q.stride(), q.data_ptr() % 16)
-    assert kv.shape[-1] == KV_BYTES and kv.stride(0) == KV_BYTES and kv.stride(-1) == 1
-    assert kv.element_size() == 1 and kv.data_ptr() % 16 == 0
-    assert slots.is_contiguous() and out.is_contiguous() and gate.stride(1) == 1
-    assert w_vc.transpose(1, 2).is_contiguous() and w_vc.data_ptr() % 16 == 0
-    assert gate.data_ptr() % 4 == 0 and gate.stride(0) % 2 == 0
+    check_operands(q_nope, q_rope, kv, w_vc, gate, out)
+    assert slots.dtype == torch.int32 and tuple(slots.shape) == (ROWS, TOPK)
+    assert slots.is_contiguous()
     assert scratch.numel() * scratch.element_size() >= scratch_bytes()
-    qk_scale = struct.unpack("<i", struct.pack("<f", float(sm_scale) * LOG2E))[0]
     _run_compiled(
         build(key),
         q_nope.data_ptr(), 2 * q_nope.stride(0), 2 * q_nope.stride(1),
         q_rope.data_ptr(), 2 * q_rope.stride(0), 2 * q_rope.stride(1),
         kv.data_ptr(), slots.data_ptr(), w_vc.data_ptr(), gate.data_ptr(), 2 * gate.stride(0),
-        out.data_ptr(), qk_scale, scratch.data_ptr(), peers.data_ptr(), rank, epoch.data_ptr(),
-        layer, 0 if tl is None else tl.data_ptr(), torch.cuda.current_stream(),
+        out.data_ptr(), scale_bits(sm_scale), scratch.data_ptr(), peers.data_ptr(), rank,
+        epoch.data_ptr(), layer, 0 if tl is None else tl.data_ptr(), torch.cuda.current_stream(),
     )  # fmt: skip

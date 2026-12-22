@@ -85,6 +85,7 @@ R_BIN, R_ABOVE, R_COUNT, R_LO, R_HI = 16, 17, 18, 24, 40
 # start, scored, staircases out, CUT, keys out, keys in, selected, end; then CUT seen by a leaf,
 # inline keys in, VERDICT out, VERDICT seen by a leaf
 TL_POINTS = 12
+NO_POS = (1 << 24) - 1  # a handed-out position that is none
 
 U32 = fx.Uint32
 _BUILDS: dict = {}
@@ -670,6 +671,19 @@ def stage_final(c, n):
         off = off + hit.select(fx.Int32(1), fx.Int32(0))
     _lds_barrier()
     outs = [tid + THREADS * q for q in range(TOPK // THREADS)]
+    if const_expr(c["positions"] is not None):
+        # the attention of the same launch reads them: every thread's four as one quad
+        w = [
+            (o < total).select(fx.ptr_load(c["hist"] + o), fx.Int32(NO_POS))
+            for o in outs
+        ]
+        words = [
+            w[0] | (w[1] << 24),
+            fx.Int32(U32(w[1]) >> U32(8)) | (w[2] << 16),
+            fx.Int32(U32(w[2]) >> U32(16)) | (w[3] << 8),
+        ]
+        _put_quad(c["positions"], s * THREADS + tid, words, c["tag"], CM_DEV)
+        return
     poss = [
         (o < total).select(fx.ptr_load(c["hist"] + o), fx.Int32(0)) for o in outs
     ]
@@ -750,14 +764,49 @@ def rounds(c, base_tag):
 
 
 # ---------------------------------------------------------------- the launch
+def context(
+    key, lds, args, *, tid, bid, row_ends, cap, exchange, rank, epoch, layer, on, tls,
+    positions=None,
+):  # fmt: skip
+    """The stages' names for this thread, and the launch's tag. ``lds``: name -> i32 pointer.
+    ``positions``: where the heads hand the selected positions out as quads, a thread's four
+    a quad, [row][thread]; None: they write the KV slots to ``args["out"]``."""
+    leaves, ctas = key.leaves, key.ctas
+    # a request's row groups on CTAs ``ctas`` apart: consecutive CTAs go to
+    # different XCDs, so a page's readers share an L2
+    group, cta = bid // ctas, bid % ctas
+    s0 = group * ROW_GROUP
+    leaf = cta * RANKS + rank
+    ends = [
+        uniform(fx.min(fx.max(ld_i32(row_ends, s0 + r), fx.Int32(0)), cap))
+        for r in range(ROW_GROUP)
+    ]
+    longest = ends[0]
+    for r in range_constexpr(1, ROW_GROUP):
+        longest = fx.max(longest, ends[r])
+    e = uniform(ld_i32(epoch, 0))
+    tag = (e << 11) | ((layer & 127) << 4) | 8  # | the round
+    c = {
+        "tid": tid, "lane": tid % 64, "wave": tid // 64, "cta": cta, "s0": s0,
+        "r": tid // ROW_THREADS, "rt": tid % ROW_THREADS, "head_row": s0 + cta,
+        "leaf": leaf, "leaves": leaves, "leaf_keys": key.leaf_keys,
+        "leaf_pages": uniform(ip.pages_on(leaf, (longest + PAGE - 1) >> 6, leaves)),
+        "table_pages": cap >> 6, "entries": key.rows * leaves,
+        "hist_words": ip.hist_words(key), "ends": ends, "on": on, "tls": tls,
+        "own": load_ptr64(exchange, rank), "bases": peer_bases(exchange, RANKS),
+        "at": {n: fx.Int64(o) for n, (o, _) in ip.region_layout(key).items()},
+        "positions": positions, "tag": tag, **lds, "args": args,
+    }  # fmt: skip
+    return c, tag
+
+
 def build(key: IndexSplitBuild):
     if key in _BUILDS:
         return _BUILDS[key]
     from sgl_amd_mono.kimi_k3.gfx950.layer import flags_offset
 
     assert ip.supported(key.rows, key.pages), key
-    leaves, ctas = key.leaves, key.ctas
-    hist_words, layout = ip.hist_words(key), ip.region_layout(key)
+    leaves, hist_words = key.leaves, ip.hist_words(key)
     flags = flags_offset()
 
     @fx.struct
@@ -792,34 +841,17 @@ def build(key: IndexSplitBuild):
             lds = fx.SharedAllocator().allocate(Smem).peek()
             on, tls = key.timeline, lds.tls.ptr
             stamp_begin(on, tls, tid, TL_POINTS)
-            # a request's row groups on CTAs ``ctas`` apart: consecutive CTAs go to
-            # different XCDs, so a page's readers share an L2
-            group, cta = bid // ctas, bid % ctas
-            s0 = group * ROW_GROUP
-            leaf = cta * RANKS + rank
-            ends = [
-                uniform(fx.min(fx.max(ld_i32(row_ends, s0 + r), fx.Int32(0)), cap))
-                for r in range(ROW_GROUP)
-            ]
-            longest = ends[0]
-            for r in range_constexpr(1, ROW_GROUP):
-                longest = fx.max(longest, ends[r])
-            e = uniform(ld_i32(epoch, 0))
-            tag = (e << 11) | ((layer & 127) << 4) | 8  # | the round
-            c = {
-                "tid": tid, "lane": tid % 64, "wave": tid // 64, "cta": cta, "s0": s0,
-                "r": tid // ROW_THREADS, "rt": tid % ROW_THREADS, "head_row": s0 + cta,
-                "leaf": leaf, "leaves": leaves, "leaf_keys": key.leaf_keys,
-                "leaf_pages": uniform(ip.pages_on(leaf, (longest + PAGE - 1) >> 6, leaves)),
-                "table_pages": cap >> 6, "entries": key.rows * leaves, "hist_words": hist_words, "ends": ends,
-                "on": on, "tls": tls, "own": load_ptr64(exchange, rank),
-                "bases": peer_bases(exchange, RANKS),
-                "at": {n: fx.Int64(o) for n, (o, _) in layout.items()},
-                "sk": lds.sk.ptr, "hist": lds.hist.ptr, "ent": lds.ent.ptr,
-                "leaf_tab": lds.leaf_tab.ptr, "stairs": lds.stairs.ptr, "win": lds.win.ptr,
-                "red": lds.red.ptr,
-                "args": {"q": q, "qs": qs, "w": w, "kv": kv, "ks": ks, "table": table, "out": out},
-            }  # fmt: skip
+            c, tag = context(
+                key,
+                {
+                    "sk": lds.sk.ptr, "hist": lds.hist.ptr, "ent": lds.ent.ptr,
+                    "leaf_tab": lds.leaf_tab.ptr, "stairs": lds.stairs.ptr,
+                    "win": lds.win.ptr, "red": lds.red.ptr,
+                },
+                {"q": q, "qs": qs, "w": w, "kv": kv, "ks": ks, "table": table, "out": out},
+                tid=tid, bid=bid, row_ends=row_ends, cap=cap, exchange=exchange, rank=rank,
+                epoch=epoch, layer=layer, on=on, tls=tls,
+            )  # fmt: skip
             stage_score(c)
             stamp(on, tls, tid, 1)
             rounds(c, tag)
@@ -841,15 +873,10 @@ def build(key: IndexSplitBuild):
     return launch
 
 
-def index_split_launch(
-    key: IndexSplitBuild, *, query, scale, weights, payload, pscale, table, row_ends, out,
-    exchange, peers, rank, epoch, layer, tl=None,
-):  # fmt: skip
-    """query [S, 32, 64] and scale [S, 256] uint8 (``Fp4IndexQuery``), weights [S, 32] f32,
-    payload [pages, 4096] and pscale [pages, 256] uint8 (the pool's FP4 index), table [cols]
-    int32 (the request's page table), row_ends [S] int32, out [S, 2048] int32. ``exchange`` and
-    ``peers``: the address tables of the exchange buffer and of the guard flags' peer buffer.
-    Rows past the table's keys stop at them."""
+def check_operands(
+    key, query, scale, weights, payload, pscale, table, row_ends, out
+) -> int:
+    """The keys the table can name, once every operand is what the kernel reads."""
     rows = key.rows
     cap = min(table.shape[0], key.pages * key.leaves) * PAGE
     assert table.shape[0] <= key.pages * key.leaves, (table.shape, key)
@@ -867,6 +894,21 @@ def index_split_launch(
             t.dtype, tuple(t.shape), shape, t.is_contiguous(),
         )  # fmt: skip
         assert t.data_ptr() % (16 if t.dtype != torch.int32 else 4) == 0
+    return cap
+
+
+def index_split_launch(
+    key: IndexSplitBuild, *, query, scale, weights, payload, pscale, table, row_ends, out,
+    exchange, peers, rank, epoch, layer, tl=None,
+):  # fmt: skip
+    """query [S, 32, 64] and scale [S, 256] uint8 (``Fp4IndexQuery``), weights [S, 32] f32,
+    payload [pages, 4096] and pscale [pages, 256] uint8 (the pool's FP4 index), table [cols]
+    int32 (the request's page table), row_ends [S] int32, out [S, 2048] int32. ``exchange`` and
+    ``peers``: the address tables of the exchange buffer and of the guard flags' peer buffer.
+    Rows past the table's keys stop at them."""
+    cap = check_operands(
+        key, query, scale, weights, payload, pscale, table, row_ends, out
+    )
     _run_compiled(
         build(key),
         query.data_ptr(), scale.data_ptr(), weights.data_ptr(), payload.data_ptr(),

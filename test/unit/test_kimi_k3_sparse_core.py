@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
-from sgl_amd_mono.common.plan import BLOCKS, WAVES
+from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_core as sc
 
 
@@ -87,3 +87,19 @@ def test_other_shapes_go_back_to_sglang():
         attend(q_nope=q, q_rope=None, kv=torch.zeros(4, 1, 576).bfloat16(), slots=slots),
     ):
         assert got is None
+
+
+def test_the_joined_launch_reads_every_position_quad_once():
+    """dsa_core: a head thread's quad against the attention CTA, wave and lane that take it."""
+    row, tid = np.meshgrid(np.arange(sc.ROWS), np.arange(THREADS), indexing="ij")
+    wrote = row * THREADS + tid
+    cta, key = np.meshgrid(np.arange(BLOCKS), np.arange(sc.KEYS), indexing="ij")
+    read = cta % sc.ROWS * THREADS + cta // sc.ROWS * (sc.KEYS // 4) + key // 4
+    # four keys a quad
+    assert np.array_equal(np.sort(read[:, ::4], axis=None), np.sort(wrote, axis=None))
+
+
+def test_the_joined_launchs_attention_fits_in_the_selects_lds():
+    from sgl_amd_mono.kimi_k3.gfx950.attention import dsa_core as dc
+
+    dc.build(dc.DsaCoreBuild())  # its asserts: the attention's words inside the select's
