@@ -17,7 +17,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc, uniform, wait_vmem
+from sgl_amd_mono.common.ops import CM_NT, fresh, mfma_bf16, rsrc, uniform, wait_vmem
 from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import _shuffle
 
@@ -177,6 +177,8 @@ def _x_direct(tid, xr, ldx, m0, bm, k0, kt, xl):
     wave's load fills 1 KB of LDS in lane order, so the rows' padding is filled too, with copies nothing reads."""
     unit, row = kt // 8, x_stride(kt) // 4
     n = bm * row
+    # opaque: the lane math otherwise moves ahead of the wait for x, into registers the weights fill
+    tid = fresh(tid)
     for i in range_constexpr((n + THREADS - 1) // THREADS):
         first = tid // 64 * 64 + THREADS * i
         if first < n:
