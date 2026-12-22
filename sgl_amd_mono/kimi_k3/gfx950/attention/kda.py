@@ -828,6 +828,8 @@ def kda_norm(c, k, req, h, ch):
     a = c["args"]
     put_core = c.get("put_core")
     g2 = pin_layout(L)["g2"][1]
+    if const_expr(c.get("order", False)):
+        gpu.barrier()  # the ring's and the conv state's stores, before a wave polls
     if tid < L * VCH:
         j = tid // VCH
         e = tid % VCH
