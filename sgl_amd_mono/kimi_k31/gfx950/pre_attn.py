@@ -388,10 +388,11 @@ def _push_all(c, bid, m, lat_p, sh_p):
 
 
 def _sum8(c, region, base, stride):
+    own = c[region].value if c.get("apart") else None  # looked up once, not between the loads
     got = [
         fx.Vector(
             bo.buffer_load(
-                rsrc(c[region].value),
+                rsrc(c[region].value if own is None else own),
                 (src * stride + base) // 2,
                 vec_width=4,
                 dtype=T.i32,
@@ -491,8 +492,12 @@ def _rows_wait(c, flags, m0, bm, m, j0, nown):
 def _row_rms(c, m0, bm, m, eps, rmsl):
     """rsqrt(mean square) of the gathered latent rows m0 .. m0 + bm -> LDS."""
     tid = c["tid"]
+    once = bool(c.get("apart"))  # OPT_POLL_APART: the address looked up once
     if tid < fx.min(bm, m - m0):
-        got = c["poll"]([(c["lss_own"], src * m + m0 + tid, 1) for src in range(TP)])
+        own = c["lss_own"] if const_expr(once) else None
+        got = c["poll"](
+            [(own or c["lss_own"], src * m + m0 + tid, 1) for src in range(TP)]
+        )
         tot = got[0][0].bitcast(fx.Float32)
         for src in range_constexpr(1, TP):
             tot = tot + got[src][0].bitcast(fx.Float32)

@@ -59,12 +59,14 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_HEAD_SPLIT4,
     OPT_HEADS_EARLY,
     OPT_IP_REG,
+    OPT_POLL_APART,
     OPT_POLL_FENCE,
     OPT_KDA_AHEAD,
     OPT_PAD_SKIP,
     OPT_ROUTER_TILES,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
+    OPT_X_DIRECT,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
 )
@@ -453,6 +455,8 @@ def kda_layer(
     n_k = (m // L) * k1.NH
     # its weights take the registers: no head's loads are held across in_proj then
     ip_regs = in_proj_tiled(m, L, gi, ip_fmt, opt)
+    # 16 rows take one round of register loads already
+    x_direct = ip_regs and bool(opt & OPT_X_DIRECT) and 16 < m <= ip_reg.ONE_SHOT
     kda_base = max(m, n_u, BLOCKS - n_i)
     kda_ahead = bool(
         opt & OPT_KDA_AHEAD
@@ -513,7 +517,8 @@ def kda_layer(
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
         | (OPT_IP_REG if ip_regs else 0)
-        | (opt & OPT_POLL_FENCE)
+        | (opt & (OPT_POLL_FENCE | OPT_POLL_APART))
+        | (OPT_X_DIRECT if x_direct else 0)
         | {1: 0, 2: OPT_HEAD_SPLIT2, 4: OPT_HEAD_SPLIT4}[split]
     )
     wrow_f = None
@@ -537,7 +542,7 @@ def kda_layer(
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
     kwl = kdaw.lds_floats(L)
-    rxw, rww = ip_reg.lds_words(m, gi.bm, kti) if ip_regs else (1, 1)
+    rxw, rww = ip_reg.lds_words(m, gi.bm, kti, x_direct) if ip_regs else (1, 1)
 
     @fx.struct
     class AbLds:
@@ -764,6 +769,7 @@ def kda_layer(
                 ca["tl_seam"], co["tl_seam"] = "as", "ms"
 
             ca["fence"] = co["fence"] = cf["fence"] = bool(opt & OPT_POLL_FENCE)
+            ca["apart"] = co["apart"] = cf["apart"] = bool(opt & OPT_POLL_APART)
 
             def sr(a, region):
                 return sreg(a.scratch, soffs[region], region)
@@ -1090,6 +1096,7 @@ def kda_layer(
                                 rl.w.ptr,
                                 cl,
                                 rlin,
+                                x_direct,
                             )
                         else:
                             ip_reg.mma_stream(

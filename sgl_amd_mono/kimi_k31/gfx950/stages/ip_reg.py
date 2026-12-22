@@ -11,12 +11,13 @@ x   up to ``ONE_SHOT`` rows: the whole tile into LDS at once when it lands (one 
     More rows do not fit beside the operands: K steps of ``_ck`` through two LDS buffers, ``_xd`` steps in flight.
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc
+from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc, uniform, wait_vmem
 from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import _shuffle
 
@@ -54,9 +55,14 @@ def x_stride(kt):
     return kt // 2 + 4
 
 
-def lds_words(m, bm, kt):
+def _units(bm, kt):
+    """16 B units of the one-shot x in LDS, its padding too, in whole waves (``_x_direct``)."""
+    return (bm * (x_stride(kt) // 4) + 63) // 64 * 64
+
+
+def lds_words(m, bm, kt, direct=False):
     if m <= ONE_SHOT:
-        x = bm * x_stride(kt)
+        x = _units(bm, kt) * 4 if direct else bm * x_stride(kt)
     else:
         _, _, rows, st = _stream(m)
         x = 2 * rows * st
@@ -165,7 +171,23 @@ def mma_stream(tid, x, ldx, m, bm, bn, k0, kt, ops, xl, wl, cl, lin):
     )
 
 
-def mma(tid, x, ldx, m, m0, bm, bn, k0, kt, ops, xl, wl, cl, lin):
+@flyc.jit
+def _x_direct(tid, xr, ldx, m0, bm, k0, kt, xl):
+    """The tile's x from memory straight into LDS (OPT_X_DIRECT), every load out at once: no registers to wait for. A
+    wave's load fills 1 KB of LDS in lane order, so the rows' padding is filled too, with copies nothing reads."""
+    unit, row = kt // 8, x_stride(kt) // 4
+    n = bm * row
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        first = tid // 64 * 64 + THREADS * i
+        if first < n:
+            e = fx.min(tid + THREADS * i, n - 1)
+            at = ((m0 + e // row) * ldx + k0 + fx.min(e % row, unit - 1) * 8) * 2
+            dst = xl + uniform(first) * 4
+            rocdl.raw_ptr_buffer_load_lds(xr, dst.llvm_ptr, 16, at, fx.Int32(0), 0, 0)
+    wait_vmem()
+
+
+def mma(tid, x, ldx, m, m0, bm, bn, k0, kt, ops, xl, wl, cl, lin, direct=False):
     """The task once its x rows have landed: ``ops`` = ``load_w``'s; the finished tile goes to ``lin`` as ``mma_tile``'s."""
     assert bn == 16 * WAVES and bm % 16 == 0 and bm <= ONE_SHOT
     lane, wave = tid % 64, tid // 64
@@ -176,7 +198,9 @@ def mma(tid, x, ldx, m, m0, bm, bn, k0, kt, ops, xl, wl, cl, lin):
     row, l32 = tid // 32, tid % 32
     src = ((m0 + row) * ldx + k0 + l32 * 8) // 2
     dst = xl + row * st + l32 * 4
-    for t in range_constexpr(bm // 16):
+    if const_expr(direct):
+        _x_direct(tid, xr, ldx, m0, bm, k0, kt, xl)
+    for t in range_constexpr(0 if direct else bm // 16):
         got = [
             fx.Vector(
                 bo.buffer_load(

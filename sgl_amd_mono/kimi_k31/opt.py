@@ -63,6 +63,12 @@ OPT_BANK_ROW = 1 << 23
 # keep the others of its CTA from issuing, and the poll may need what they store (kda_layer, dsa_post and
 # draft_post_mlp)
 OPT_POLL_FENCE = 1 << 24
+# round trips a wait did not need (kda_layer and dsa_post). gfx9's vmcnt counts stores too, so the wave that pushes a
+# seam's scalars to the eight ranks saw its polls return only once its own pushes were acknowledged: another wave polls.
+# And a region's address is looked up once for a stage's eight loads, not between them
+OPT_POLL_APART = 1 << 25
+# OPT_IP_REG's x straight from memory into LDS where it took two rounds of register loads (17 .. 32 rows)
+OPT_X_DIRECT = 1 << 26
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -83,5 +89,11 @@ WIDE_OPT = (
 )
 # measured on the replay bench only: off until a served run has them (a server takes them through the variable)
 OFF_OPT = (
-    OPT_IP_REG | OPT_HEAD_SPLIT2 | OPT_HEAD_SPLIT4 | OPT_BANK_ROW | OPT_POLL_FENCE
+    OPT_IP_REG
+    | OPT_HEAD_SPLIT2
+    | OPT_HEAD_SPLIT4
+    | OPT_BANK_ROW
+    | OPT_POLL_FENCE
+    | OPT_POLL_APART
+    | OPT_X_DIRECT
 )
