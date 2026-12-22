@@ -64,6 +64,9 @@ logger = logging.getLogger(__name__)
 
 TP = dpm.TP
 NUM_LAYERS = 5
+# SGLANG_AMD_MONO_K31_DRAFT_MARKOV=1: the Markov block's steps, five launches each, as one launch
+# (gfx950/draft_markov.py). Off until it is served.
+MARKOV = os.environ.get("SGLANG_AMD_MONO_K31_DRAFT_MARKOV", "0") == "1"
 
 DRAFT_CONFIG = dict(
     model_type="qwen3",
@@ -1500,6 +1503,18 @@ def _build(model, hf_config, ctx) -> _Draft | _StockDraft:
         model.norm.weight.device,
         ctx.deadline_s,
     )
+    if MARKOV:
+        from sgl_amd_mono.kimi_k31 import draft_markov_host as markov
+
+        if markov.sglang_calls_it():
+            model.__dict__[markov.HOOK] = markov.walker_factory(
+                model,
+                rank=parallel.tp_rank,
+                group=parallel.tp_group.cpu_group,
+                deadline_s=ctx.deadline_s,
+            )
+        else:
+            logger.warning("monokernel: this SGLang's draft sampler takes no plugin walker")
     logger.info(
         "monokernel: kimi_k31 DSpark draft attached (widths=%s, 5x fused post_attn+mlp+norm)",
         list(agreed_widths),
