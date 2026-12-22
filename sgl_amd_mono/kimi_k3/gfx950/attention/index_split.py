@@ -82,7 +82,9 @@ DONE, AGAIN = 1, 2  # VERDICT's first word; AGAIN: mode << 8 | shift << 16 too
 W_ACTIVE, W_MODE, W_LO, W_SHIFT = range(4)
 # LDS result words of the scans
 R_BIN, R_ABOVE, R_COUNT, R_LO, R_HI = 16, 17, 18, 24, 40
-TL_POINTS = 8  # start, scored, staircases out, CUT, keys out, keys in, selected, end
+# start, scored, staircases out, CUT, keys out, keys in, selected, end; then CUT seen by a leaf,
+# inline keys in, VERDICT out, VERDICT seen by a leaf
+TL_POINTS = 12
 
 U32 = fx.Uint32
 _BUILDS: dict = {}
@@ -454,6 +456,7 @@ def stage_send(c, tag):
     cut = fx.Int32(0)
     if active:
         cut = _poll_quads(c["own"] + c["at"]["cut"], [s], tag, CM_DEV)[0]
+    stamp(c["on"], c["tls"], c["tid"], 8)
     keys = c["sk"] + r * c["leaf_keys"]
     comp = c["hist"] + r * c["hist_words"]
     n = active.select(c["leaf_pages"] << 6, fx.Int32(0))
@@ -472,7 +475,7 @@ def stage_send(c, tag):
             fx.ptr_store(k, comp + (2 * off + 1))
         off = off + hit.select(fx.Int32(1), fx.Int32(0))
     _lds_barrier()
-    base = (s * c["leaves"] + c["leaf"]) * c["entry_quads"]
+    entry = s * c["leaves"] + c["leaf"]
 
     def pair(e):
         """Keys e and e + 1 (past the count: whatever the words hold)."""
@@ -485,13 +488,12 @@ def stage_send(c, tag):
             words = pair(fx.max(2 * rt - 1, fx.Int32(0)))
             head = [total, fx.ptr_load(comp), fx.ptr_load(comp + 1)]
             words = [(rt == 0).select(h, w) for h, w in zip(head, words)]
-            _push_quad(c, "keys", base + rt, words, tag)
+            _push_quad(c, "keys", ip.key_quad(entry, rt, c["entries"]), words, tag)
         more = fx.max(total - (INLINE - 1), fx.Int32(0)) >> 1
         for k in range(rt, more, fx.Int32(ROW_THREADS)):
             k = fx.Int32(k)
-            _push_quad(
-                c, "keys", base + INLINE_QUADS + k, pair(INLINE + 2 * k), tag
-            )
+            at = ip.key_quad(entry, INLINE_QUADS + k, c["entries"])
+            _push_quad(c, "keys", at, pair(INLINE + 2 * k), tag)
 
 
 @flyc.jit
@@ -511,7 +513,7 @@ def stage_head(c, tag):
     mask = (1 << IDX_BITS) - 1
     words = _poll_quads(
         keys,
-        [(s * leaves + tid) * c["entry_quads"] + q for q in range(INLINE_QUADS)],
+        [ip.key_quad(s * leaves + tid, q, c["entries"]) for q in range(INLINE_QUADS)],
         tag,
         CM_SYS,
     )
@@ -519,6 +521,7 @@ def stage_head(c, tag):
     inline = fx.min(count, fx.Int32(INLINE))
     more = fx.max(count - (INLINE - 1), fx.Int32(0)) >> 1
     in_off, in_all = _scan(c, inline, 0, WAVES)
+    stamp(c["on"], c["tls"], tid, 9)
     ex_off, ex_all = _scan(c, count - inline, 0, WAVES)
     q_off, q_all = _scan(c, more, 0, WAVES)
     n = in_all + ex_all
@@ -537,6 +540,7 @@ def stage_head(c, tag):
             tag,
             CM_DEV,
         )
+    stamp(c["on"], c["tls"], tid, 10)
     if fits:
         _store_key(c, count > 0, in_off, words[1], words[2] & mask, tid)
         for e in range_constexpr(1, INLINE):
@@ -558,7 +562,7 @@ def stage_head(c, tag):
             k = x - fx.ptr_load(c["leaf_tab"] + leaf)
             e = fx.ptr_load(c["leaf_tab"] + (leaves + leaf)) + 2 * k
             left = fx.ptr_load(c["leaf_tab"] + (2 * leaves + leaf)) - INLINE - 2 * k
-            at = (s * leaves + leaf) * c["entry_quads"] + INLINE_QUADS + k
+            at = ip.key_quad(s * leaves + leaf, INLINE_QUADS + k, c["entries"])
             got = _poll_quads(keys, [at], tag, CM_SYS)
             _store_key(c, left > 0, e, got[0], got[2] & mask, leaf)
             _store_key(c, left > 1, e + 1, got[1], (got[2] >> IDX_BITS) & mask, leaf)
@@ -690,6 +694,7 @@ def stage_next(c, tag):
             c["own"] + c["at"]["verdict"], [c["s0"] + r], tag, CM_DEV
         )
         code, lo = got[0], got[1]
+    stamp(c["on"], c["tls"], c["tid"], 11)
     again = (code & 0xFF) == AGAIN
     # the row's words may still be read above
     _lds_barrier()
@@ -806,7 +811,7 @@ def build(key: IndexSplitBuild):
                 "r": tid // ROW_THREADS, "rt": tid % ROW_THREADS, "head_row": s0 + cta,
                 "leaf": leaf, "leaves": leaves, "leaf_keys": key.leaf_keys,
                 "leaf_pages": uniform(ip.pages_on(leaf, (longest + PAGE - 1) >> 6, leaves)),
-                "table_pages": cap >> 6, "entry_quads": key.entry_quads, "hist_words": hist_words, "ends": ends,
+                "table_pages": cap >> 6, "entries": key.rows * leaves, "hist_words": hist_words, "ends": ends,
                 "on": on, "tls": tls, "own": load_ptr64(exchange, rank),
                 "bases": peer_bases(exchange, RANKS),
                 "at": {n: fx.Int64(o) for n, (o, _) in layout.items()},
