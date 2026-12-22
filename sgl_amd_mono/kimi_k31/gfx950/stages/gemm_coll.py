@@ -75,9 +75,10 @@ def _arrive(tid, cnt, tile, ks, slot):
 
 
 @flyc.jit
-def _arrive_all(tid, cnt, tile, ks, slot, stride=1):
+def _arrive_all(tid, cnt, tile, ks, slot, stride=1, meanwhile=None):
     """Count this K slice in ``tile``'s counter, then wait until every slice of
-    the tile has: they are consecutive tasks of one round, so the wait is short."""
+    the tile has: they are consecutive tasks of one round, so the wait is short.
+    ``meanwhile()``: what waves 1 .. 7 issue while wave 0 waits."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     if tid == 0:
@@ -88,6 +89,9 @@ def _arrive_all(tid, cnt, tile, ks, slot, stride=1):
         old = fx.llvm.atomic_add(ptr, fx.Int32(1), syncscope="agent")
         target = (old // ks + 1) * ks
         _spin(lambda: ld_i32(cnt, tile * stride, CM_DEV), lambda v: (v - target) < 0)
+    if const_expr(meanwhile is not None):
+        if tid >= 64:
+            meanwhile()
     gpu.barrier()
 
 

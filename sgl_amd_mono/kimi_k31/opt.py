@@ -74,6 +74,10 @@ OPT_X_DIRECT = 1 << 26
 # the read and the pushing wave for its pushes' acknowledgements too (kda_layer and dsa_post); the MoE tail's latent norm
 # before the row's flags, not after its sum (kda_layer)
 OPT_NORM_AHEAD = 1 << 28
+# a split KDA head (OPT_HEAD_SPLIT*) reads ahead of its wait for in_proj: the argument table and its small inputs before
+# the CTA's in_proj task, its f_b and state rows while that task's K slices merge, into the LDS its x has left; then one
+# round of polls where it took four, and no address looked up on the way to the core (kda_layer)
+OPT_HEAD_AHEAD = 1 << 29
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -102,4 +106,5 @@ OFF_OPT = (
     | OPT_POLL_APART
     | OPT_X_DIRECT
     | OPT_NORM_AHEAD
+    | OPT_HEAD_AHEAD
 )
