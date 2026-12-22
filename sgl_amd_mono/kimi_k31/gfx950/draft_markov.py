@@ -61,7 +61,7 @@ CHUNKS = RANK // 128
 TASKS = MINE // 16 * CHUNKS  # 20 (16 rows, K 128) MFMA tasks, 4 KB of W2 each
 PER = -(-TASKS // WAVES)  # tasks a wave
 XROW = RANK + 8  # bf16 a padded W1 row in LDS
-MAX_ROWS, MAX_STEPS = 16, 8  # one MFMA's tokens; the tag's step field
+MAX_ROWS, MAX_STEPS = 48, 8  # LDS and one head a row; the tag's step field
 HEAD_STRIDE = BLOCKS // MAX_ROWS
 NONE = 0x7FFFFFFF
 STEP_POINTS = 5  # x in LDS, logits, candidate out, head's pick out, next tokens
@@ -203,32 +203,43 @@ def _rows_in(c):
 
 @flyc.jit
 def _logits(c, ops):
-    """The CTA's MFMA tasks -> LDS, 16 rows x 16 tokens each."""
+    """The CTA's MFMA tasks -> LDS, 16 W2 rows x 16 requests each; the operands stay in their
+    registers for every 16 requests."""
     lane, wave = c["lane"], c["wave"]
-    t = fx.min(lane % 16, c["S"] - 1)
-    for i in range_constexpr(PER):
-        task = wave + WAVES * i
-        at = fx.min(task, TASKS - 1)
-        acc = fx.Vector.filled(4, 0.0, fx.Float32)
-        for q in range_constexpr(4):
-            k = at % CHUNKS * 128 + lane // 16 * 8 + 32 * q
-            x = _lv(c["xl"] + (t * XROW + k) // 2, 4)
-            acc = mfma_bf16(ops[i][q].bitcast(fx.BFloat16), x.bitcast(fx.BFloat16), acc)
-        if task < TASKS:
-            fx.ptr_store(acc, c["red"] + (at * 64 + lane) * 4)
+    for sixteen in range_constexpr(_sixteens(c["S"])):
+        t = fx.min(sixteen * 16 + lane % 16, c["S"] - 1)
+        for i in range_constexpr(PER):
+            task = wave + WAVES * i
+            at = fx.min(task, TASKS - 1)
+            acc = fx.Vector.filled(4, 0.0, fx.Float32)
+            for q in range_constexpr(4):
+                k = at % CHUNKS * 128 + lane // 16 * 8 + 32 * q
+                x = _lv(c["xl"] + (t * XROW + k) // 2, 4)
+                acc = mfma_bf16(ops[i][q].bitcast(fx.BFloat16), x.bitcast(fx.BFloat16), acc)
+            if task < TASKS:
+                fx.ptr_store(acc, c["red"] + ((sixteen * TASKS + at) * 64 + lane) * 4)
     gpu.barrier()
 
 
+def _sixteens(rows):
+    return -(-rows // 16)
+
+
+def _quads(c):
+    """This thread's (row, token quad) items of the CTA's QUADS a row."""
+    n = QUADS * c["S"]
+    return [fx.min(c["tid"] + THREADS * i, n - 1) for i in range(-(-n // THREADS))]
+
+
 @flyc.jit
-def _pick(c, step, base):
-    """The CTA's logits, kept, and each row's best token of the CTA's 80 -> its candidate."""
-    s, tid, bid = c["S"], c["tid"], c["bid"]
-    e = fx.min(tid, QUADS * s - 1)
+def _pick_quad(c, step, e, base):
+    """Item ``e``: four logits, kept, and the best of the four tokens -> LDS."""
+    bid = c["bid"]
     row, j = e // QUADS, e % QUADS
     group = j // 4
     dot = None
     for ch in range_constexpr(CHUNKS):
-        at = ((group * CHUNKS + ch) * 64 + j % 4 * 16 + row) * 4
+        at = ((row // 16 * TASKS + group * CHUNKS + ch) * 64 + j % 4 * 16 + row % 16) * 4
         part = _lv(c["red"] + at, 4, fx.Float32)
         dot = part if dot is None else dot + part
     b = [bf_lo(base[0]), bf_hi(base[0]), bf_lo(base[1]), bf_hi(base[1])]
@@ -242,12 +253,19 @@ def _pick(c, step, base):
     for i in range_constexpr(4):
         noisy = v[i] / per + _gumbel(words[i])
         bv, bi = _better(hot.select(noisy, v[i]), first + i, bv, bi)
-    if tid < QUADS * s:
-        pair = fx.Vector.from_elements([bf16_pair(v[0], v[1]), bf16_pair(v[2], v[3])], fx.Float32)
-        bo.buffer_store(pair, rsrc(c["logits"]), _word(c, row, step, j))
-        fx.ptr_store(
-            fx.Vector.from_elements([bv.bitcast(fx.Int32), bi], fx.Int32), c["best"] + e * 2
-        )
+    # threads past the end do the last item again: the same values
+    pair = fx.Vector.from_elements([bf16_pair(v[0], v[1]), bf16_pair(v[2], v[3])], fx.Float32)
+    bo.buffer_store(pair, rsrc(c["logits"]), _word(c, row, step, j))
+    fx.ptr_store(fx.Vector.from_elements([bv.bitcast(fx.Int32), bi], fx.Int32), c["best"] + e * 2)
+
+
+@flyc.jit
+def _pick(c, step, base):
+    """The CTA's logits and each row's best token of the CTA's 80 -> its candidate."""
+    s, tid, bid = c["S"], c["tid"], c["bid"]
+    es = _quads(c)
+    for i in range_constexpr(len(es)):
+        _pick_quad(c, step, es[i], base[i])
     gpu.barrier()
     stamp(c["on"], c["tls"], tid, c["mark"] + 1)
     if tid < s:
@@ -327,14 +345,19 @@ def _next(c, step):
 
 
 @flyc.jit
-def _step(c, ops, base, step, base_tag, e):
-    """One step; ``e``: the thread's token quad."""
+def _step(c, ops, base, step, base_tag):
     tid, bid, on, tls = c["tid"], c["bid"], c["on"], c["tls"]
     mark = 2 + STEP_POINTS * step
     c = dict(c, tag=base_tag | step, mark=mark)
     # issued ahead of the step's first wait
-    at = _word(c, e // QUADS, step, e % QUADS)
-    b = fx.Vector(bo.buffer_load(rsrc(base), at, vec_width=2, dtype=T.i32))
+    b = [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(base), _word(c, e // QUADS, step, e % QUADS), vec_width=2, dtype=T.i32
+            )
+        )
+        for e in _quads(c)
+    ]
     _rows_in(c)
     stamp(on, tls, tid, mark)
     _logits(c, ops)
@@ -357,11 +380,11 @@ def build(key: MarkovBuild):
     @fx.struct
     class Smem:
         xl: fx.Array[fx.Int32, s * XROW // 2, 16]
-        red: fx.Array[fx.Float32, TASKS * 256, 16]
+        red: fx.Array[fx.Float32, _sixteens(s) * TASKS * 256, 16]
         best: fx.Array[fx.Int32, 2 * max(BLOCKS, QUADS * s), 16]
-        pick: fx.Array[fx.Int32, 2 * 32, 16]
-        prev: fx.Array[fx.Int32, 16, 16]
-        temps: fx.Array[fx.Float32, 16, 16]
+        pick: fx.Array[fx.Int32, 2 * MAX_ROWS, 16]
+        prev: fx.Array[fx.Int32, MAX_ROWS, 16]
+        temps: fx.Array[fx.Float32, MAX_ROWS, 16]
         tls: fx.Array[fx.Int64, key.points if key.timeline else 1, 16]
 
     keyed = key_tuple(key, SOURCES)
@@ -371,8 +394,8 @@ def build(key: MarkovBuild):
         known_block_size=[THREADS, 1, 1],
     )
     def markov(
-        w1: Int64, w2: Int64, base: Int64, logits: Int64, anchor: Int64, temps: Int64,
-        offset: Int64, out: Int64, key_lo: Int32, key_hi: Int32, vocab: Int32, local: Int64,
+        w1: Int64, w2: Int64, base: Int64, logits: Int64, anchor: Int64, anchor_row: Int32,
+        temps: Int64, offset: Int64, out: Int64, key_lo: Int32, key_hi: Int32, vocab: Int32, local: Int64,
         exchange: Int64, rank: Int32, epoch: Int64, tl: Int64,
     ):  # fmt: skip
         _ = keyed
@@ -399,27 +422,26 @@ def build(key: MarkovBuild):
             base_tag = (uniform(ld_i32(epoch, 0)) << 4) | 8
             ops = _weights(c, w2)
             row = fx.min(tid, s - 1)
-            first, temp = ld_i32(anchor, row * 2), ld_i32(temps, row).bitcast(fx.Float32)
+            first, temp = ld_i32(anchor, row * anchor_row * 2), ld_i32(temps, row).bitcast(fx.Float32)
             if tid < s:
                 fx.ptr_store(first, c["prev"] + tid)
                 fx.ptr_store(temp, c["temps"] + tid)
             gpu.barrier()
             stamp(on, tls, tid, 1)
-            e = fx.min(tid, QUADS * s - 1)
             for step in range(steps):
-                _step(c, ops, base, fx.Int32(step), base_tag, e)
+                _step(c, ops, base, fx.Int32(step), base_tag)
             stamp(on, tls, tid, key.points - 1)
             stamp_flush(on, tls, tl, tid, bid, key.points)
 
     @flyc.jit
     def launch(
-        w1: Int64, w2: Int64, base: Int64, logits: Int64, anchor: Int64, temps: Int64,
-        offset: Int64, out: Int64, key_lo: Int32, key_hi: Int32, vocab: Int32, local: Int64,
+        w1: Int64, w2: Int64, base: Int64, logits: Int64, anchor: Int64, anchor_row: Int32,
+        temps: Int64, offset: Int64, out: Int64, key_lo: Int32, key_hi: Int32, vocab: Int32, local: Int64,
         exchange: Int64, rank: Int32, epoch: Int64, tl: Int64, stream: fx.Stream = _STREAM,
     ):  # fmt: skip
         _ = keyed
         markov(
-            w1, w2, base, logits, anchor, temps, offset, out, key_lo, key_hi, vocab, local,
+            w1, w2, base, logits, anchor, anchor_row, temps, offset, out, key_lo, key_hi, vocab, local,
             exchange, rank, epoch, tl,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
@@ -437,7 +459,7 @@ def markov_launch(
     vocab_start, local, exchange, rank, epoch, tl=None,
 ):  # fmt: skip
     """w1 [vocab, 512] and w2_tiled [20480, 512] (``wfmt.tile_bf16``) bf16; base and logits
-    [rows, steps, 20480] bf16; anchor [rows] and out [rows, steps] int64; temps [rows] f32 (0:
+    [rows, steps, 20480] bf16; anchor [rows] (any stride) and out [rows, steps] int64; temps [rows] f32 (0:
     argmax); offset int64 [1]. ``local``: ``local_bytes()`` of this GPU's uncached memory;
     ``exchange``: the address table of ``exchange_bytes()`` a rank."""
     import torch
@@ -449,14 +471,15 @@ def markov_launch(
         (anchor, torch.int64, (rows,)), (temps, torch.float32, (rows,)),
         (out, torch.int64, (rows, key.steps)), (offset, torch.int64, (1,)),
     ):  # fmt: skip
-        assert t.dtype == dtype and t.is_contiguous() and t.dim() == len(shape), (t.dtype, t.shape)
+        assert t.dtype == dtype and t.dim() == len(shape), (t.dtype, t.shape)
+        assert t.is_contiguous() or t is anchor, t.stride()
         assert all(w is None or n == w for n, w in zip(t.shape, shape)), (tuple(t.shape), shape)
     assert w1.data_ptr() % 16 == 0 and w2_tiled.data_ptr() % 16 == 0
     assert vocab_start % 4 == 0 and local.numel() * local.element_size() >= local_bytes()
     _run_compiled(
         build(key),
         w1.data_ptr(), w2_tiled.data_ptr(), base.data_ptr(), logits.data_ptr(),
-        anchor.data_ptr(), temps.data_ptr(), offset.data_ptr(), out.data_ptr(),
+        anchor.data_ptr(), anchor.stride(0), temps.data_ptr(), offset.data_ptr(), out.data_ptr(),
         _i32(noise_key), _i32(noise_key >> 32), vocab_start, local.data_ptr(),
         exchange.data_ptr(), rank, epoch.data_ptr(), 0 if tl is None else tl.data_ptr(),
         torch.cuda.current_stream(),
