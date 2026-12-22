@@ -21,6 +21,7 @@ HOOK = "_mono_topk"
 SGLANG_READS = {
     "srt/layers/attention/dsa/dsa_indexer_hip.py": (
         "_fp4_topk",
+        "fp4_topk_lanes",
         "max_cols",
     ),
     "srt/layers/attention/dsa/dsa_indexer.py": (
@@ -51,9 +52,9 @@ def agreed_refusal(layers, rows: int, group) -> Optional[str]:
 
 def refusal(layers, rows: int) -> Optional[str]:
     """Why this rank cannot serve these DSA layers at this width, or None."""
-    from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+    from sglang.srt.layers.attention.dsa.dsa_indexer_hip import fp4_topk_lanes
 
-    if f'"{HOOK}"' not in inspect.getsource(dsa_indexer_hip):
+    if f'"{HOOK}"' not in inspect.getsource(inspect.getmodule(fp4_topk_lanes)):
         return "this SGLang's FP4 indexer takes no plugin top-k"
     if not layers:
         return "no DSA layer has the projection front"
