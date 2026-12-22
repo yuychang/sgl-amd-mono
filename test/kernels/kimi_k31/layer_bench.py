@@ -21,7 +21,7 @@ from chain_bench import EPS, attn_res_ref
 from gemm_coll_bench import graph_us
 from pre_attn_bench import kda_ref, win_bufs, win_ref
 
-from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE, OPT_IP_REG
 
 TP = 8
 SETS = 3
@@ -279,7 +279,7 @@ def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs, scratch):
             # the launches read one bank here (run()), as a step's do: ``build``'s launch fills the cache, the
             # timed one is a later launch of the step (--gc a,m: the snapshots cached before its two seams;
             # default all of them)
-            one(0, launch=la)
+            one(0, launch=la, opt=o)
             torch.cuda.synchronize()
             dist.barrier()
             gc = (
@@ -298,8 +298,8 @@ def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs, scratch):
         # an arm with other tiles lays the shared buffers out its own way, inside the same halves
         assert pla.peer_offsets[1] <= build["half_bytes"], o
 
-        def fn(i, la=la):
-            one(i, launch=la)
+        def fn(i, la=la, o=o):
+            one(i, launch=la, opt=o)
 
         for i in range(nl):
             fn(i)
@@ -680,10 +680,18 @@ def run(args, m, rank, dev, cpu):
         for _ in range(args.wsets - 1)
     ]
 
-    def one(i, sb=None, launch=launch):
+    # OPT_IP_REG launches of up to 32 rows read in_proj from its tiled copy (as many as the row-major ones)
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    any_reg = m <= 32 and any(o & OPT_IP_REG for o in [args.opt] + arm_opts)
+    tiled = [wfmt.tile_bf16(w[1]) for w in wsets] if any_reg else []
+
+    def one(i, sb=None, launch=launch, opt=args.opt):
         if i % step == 0:
             epoch[0].add_(1)
         w_up_r, w_ip, wo, wf_dev, w_sd = wsets[i % len(wsets)]
+        if opt & OPT_IP_REG and m <= 32:
+            w_ip = tiled[i % len(wsets)]
         launch(
             cur["lat_p"][i].data_ptr(),
             cur["sh_p"][i].data_ptr(),

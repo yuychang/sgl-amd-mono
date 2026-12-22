@@ -36,7 +36,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
 from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pre
-from sgl_amd_mono.kimi_k31.gfx950.stages import coll
+from sgl_amd_mono.kimi_k31.gfx950.stages import coll, ip_reg
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import gc_pairs, red_words
@@ -56,6 +56,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
     OPT_HEADS_EARLY,
+    OPT_IP_REG,
     OPT_KDA_AHEAD,
     OPT_PAD_SKIP,
     OPT_ROUTER_TILES,
@@ -264,7 +265,8 @@ def kda_layer(
     MoE tail scales the gathered latent by (else ``w_up`` is ``pre.fold_up``'s copy). ``opt``: OPT_* bits.
     ``gram_cached`` (OPT_GRAM_CACHE builds; else ignored): (a, m), the leading bank snapshots whose Gram
     entries the scratch region ``gcache`` holds for this step when the attention seam / the MLP seam runs
-    (an earlier seam on this scratch stored them: ``attnres.attnres_row``)."""
+    (an earlier seam on this scratch stored them: ``attnres.attnres_row``). An OPT_IP_REG build of up to
+    ``ip_reg.MAX_ROWS`` rows reads ``w_ip`` in Kimi-K3's tiled layout (``wfmt.tile_bf16``)."""
     # sort: False / None (off), True or "sgl" (SGLang's BM32 small sort + mxfp8 quant), "aux16" (aiter's BM16 aux sort)
     sort = ("sgl" if sort is True else sort) or None
     assert sort is None or sort in mf.SORT_KINDS, sort
@@ -421,12 +423,20 @@ def kda_layer(
     # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
     # in_proj task) and issue those loads before that task (ring builds with an f32 state: read only)
     n_k = (m // L) * k1.NH
+    ip_regs = bool(  # its weights take the registers: no head's loads are held across in_proj then
+        opt & OPT_IP_REG
+        and ip_fmt == wfmt.BF16
+        and m <= ip_reg.MAX_ROWS
+        and tmi == 1
+        and gi.bn == 128
+    )
     kda_base = max(m, n_u, BLOCKS - n_i)
     kda_ahead = bool(
         opt & OPT_KDA_AHEAD
         and m <= OPT_SMALL_ROWS
         and ring
         and not state_bf16
+        and not ip_regs
         and n_k + n_i > BLOCKS
         and kda_base + n_k <= BLOCKS
     )
@@ -477,6 +487,7 @@ def kda_layer(
         | (mf.groups_bit(m) if tail_grp else 0)
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
+        | (OPT_IP_REG if ip_regs else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -499,6 +510,7 @@ def kda_layer(
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
     kwl = kdaw.lds_floats(L)
+    rxw, rww = ip_reg.lds_words(gi.bm, kti) if ip_regs else (1, 1)
 
     @fx.struct
     class AbLds:
@@ -527,7 +539,23 @@ def kda_layer(
         bb: fx.Array[fx.Int32, mf.E, 16]
         sa: fx.Array[fx.Int32, WAVES, 16]
 
-    if tail_grp:
+    @fx.struct
+    class RegLds:
+        x: fx.Array[fx.Int32, rxw, 16]
+        w: fx.Array[fx.Int32, rww, 16]
+
+    if ip_regs:
+
+        @fx.union
+        class Smem:
+            ab: AbLds
+            c: CLds
+            kw: KdwLds
+            srt: SortLds
+            grp: GrpLds
+            reg: RegLds
+
+    elif tail_grp:
 
         @fx.union
         class Smem:
@@ -997,55 +1025,81 @@ def kda_layer(
                     else:
                         ip_scale = None
                         w_ip_ptr, w_ip_n0, w_ip_lim = a3.w_ip, n0, nin
-                    wpre = w_preload(
-                        tid,
-                        w_ip_ptr,
-                        H,
-                        nin,
-                        n0,
-                        sk * kti,
-                        kti,
-                        gi.bm,
-                        gi.bn,
-                        DEPTH,
-                        None,
-                        ip_fmt,
-                        w_ip_lim,
-                        w_ip_n0,
-                    )
-                    pre._rows_wait(
-                        ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
-                    )
-                    mf._fine(cf, "ip x")
-                    mma_tile(
-                        tid,
-                        xa,
-                        H,
-                        m,
-                        m0,
-                        w_ip_ptr,
-                        H,
-                        nin,
-                        n0,
-                        sk * kti,
-                        kti,
-                        gi.bm,
-                        gi.bn,
-                        gi.wm,
-                        gi.wn,
-                        lds.xs.ptr,
-                        lds.ws.ptr,
-                        None,
-                        DEPTH,
-                        atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
-                        cl,
-                        wfmt=ip_fmt,
-                        w_scale=ip_scale,
-                        wn_lim=w_ip_lim,
-                        wn0=w_ip_n0,
-                        wpre=wpre,
-                        pad_skip=ps_i,
-                    )
+                    if const_expr(ip_regs):
+                        rl = st.reg.peek()
+                        ops = ip_reg.load_w(
+                            tid, a3.w_ip, nin, H, n0, sk * kti, kti, rl.w.ptr
+                        )
+                        pre._rows_wait(
+                            ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
+                        )
+                        mf._fine(cf, "ip x")
+                        ip_reg.mma(
+                            tid,
+                            xa,
+                            H,
+                            m,
+                            m0,
+                            gi.bm,
+                            gi.bn,
+                            sk * kti,
+                            kti,
+                            ops,
+                            rl.x.ptr,
+                            rl.w.ptr,
+                            cl,
+                            atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
+                        )
+                    else:
+                        wpre = w_preload(
+                            tid,
+                            w_ip_ptr,
+                            H,
+                            nin,
+                            n0,
+                            sk * kti,
+                            kti,
+                            gi.bm,
+                            gi.bn,
+                            DEPTH,
+                            None,
+                            ip_fmt,
+                            w_ip_lim,
+                            w_ip_n0,
+                        )
+                        pre._rows_wait(
+                            ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
+                        )
+                        mf._fine(cf, "ip x")
+                        mma_tile(
+                            tid,
+                            xa,
+                            H,
+                            m,
+                            m0,
+                            w_ip_ptr,
+                            H,
+                            nin,
+                            n0,
+                            sk * kti,
+                            kti,
+                            gi.bm,
+                            gi.bn,
+                            gi.wm,
+                            gi.wn,
+                            lds.xs.ptr,
+                            lds.ws.ptr,
+                            None,
+                            DEPTH,
+                            atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
+                            cl,
+                            wfmt=ip_fmt,
+                            w_scale=ip_scale,
+                            wn_lim=w_ip_lim,
+                            wn0=w_ip_n0,
+                            wpre=wpre,
+                            pad_skip=ps_i,
+                        )
                     mf._fine(cf, "ip mma")
                     _arrive_all(
                         tid,
