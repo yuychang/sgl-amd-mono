@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
-from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
+from sgl_amd_mono.common.plan import BLOCKS, WAVES
 from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_core as sc
 
 
@@ -17,21 +17,20 @@ def test_every_partial_quad_is_written_once_and_read_once():
     )
     merge = (cta % sc.ROWS * WAVES + wave) * (sc.HEADS // 4) + g
     wrote = sc.part_quad(merge, cta // sc.ROWS, l16, q)
-    cta, tid, q = np.meshgrid(
-        *map(np.arange, (sc.MERGES, THREADS, 3)), indexing="ij"
+    cta, wave, i, lane = np.meshgrid(
+        *map(np.arange, (sc.MERGES, WAVES, sc.SPW, 48)), indexing="ij"
     )
-    read = sc.part_quad(cta, tid % 64 % 32, tid // 32, q)
+    read = sc.part_quad(cta, wave * sc.SPW + i, lane % 16, lane // 16)
+    # one load moves a run of 48 quads: whole cache lines
+    assert (np.diff(read, axis=-1) == 1).all()
     for at in (wrote, read):
         assert np.array_equal(np.sort(at, axis=None), np.arange(sc.PART_QUADS))
 
 
 def test_every_merged_quad_is_written_once_and_read_once():
-    cta, tid = np.meshgrid(np.arange(sc.MERGES), np.arange(THREADS), indexing="ij")
-    lane = tid % 64
-    head, puts = cta % 3 * 4 + lane // 8 % 4, lane % 8 == 0
-    wrote = sc.x_quad(head, cta // 24, cta % 24 // 3, tid // 32)[puts]
-    # a merge CTA has two half waves of 32 lanes a wave: each puts its own four columns
-    assert np.array_equal(np.sort(wrote), np.arange(sc.X_QUADS))
+    cta, tid = np.meshgrid(np.arange(sc.MERGES), np.arange(64), indexing="ij")
+    wrote = sc.x_quad(cta % 3 * 4 + tid // 16, cta // 24, cta % 24 // 3, tid % 16)
+    assert np.array_equal(np.sort(wrote, axis=None), np.arange(sc.X_QUADS))
     task, e = np.meshgrid(np.arange(sc.UV_TASKS), np.arange(1024), indexing="ij")
     read = sc.x_quad(task // 4, 0, 0, e)
     assert read.max() < sc.X_QUADS
