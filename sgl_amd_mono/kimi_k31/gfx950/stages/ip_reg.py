@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""in_proj of the wide launch with its weights waiting in registers (buckets of up to 32 rows).
+"""in_proj of the wide launch with its weights waiting in registers (buckets of up to ``MAX_ROWS`` rows).
 
 A task is ``tile_mma``'s on a 1 x 8 wave grid: 128 columns (a wave 16 of them) x one K slice of the rows' one tile, the
 same MFMAs in the same K order, so the same partial sums bit for bit. What differs is where the operands wait:
 
 W   Kimi-K3's tiled copy (``wfmt.tile_bf16``): what a wave-wide 16 B a lane load reads is one MFMA's operand, 1 KB in one
-    piece. A task's operands are read before its x is there, while the CTA would only wait: the first ``NL`` of them
-    into LDS, the others into registers. Row-major rows would give each load 16 pieces of 64 B, half the bandwidth.
-x   the whole tile into LDS at once when it lands (one load latency), not a K step at a time behind a barrier each.
+    piece. A task's operands are read before its x is there, while the CTA would only wait: the first ``n_lds`` of
+    them into LDS, the others into registers. Row-major rows would give each load 16 pieces of 64 B, half the bandwidth.
+x   up to ``ONE_SHOT`` rows: the whole tile into LDS at once when it lands (one load latency, no barrier a K step).
+    More rows do not fit beside the operands: K steps of ``CK`` through two LDS buffers, ``_xd`` steps in flight.
 """
 
 import flydsl.expr as fx
@@ -20,9 +21,27 @@ from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import _shuffle
 
 KM = 32  # K an MFMA sums
-NL = 4  # operands of a wave that wait in LDS (the registers do not hold them all: 4 VGPRs each)
-XR = 7  # 16 B x pieces a thread has in flight: a row of the K slice is 32 threads x 7
-MAX_ROWS = 32  # the x tile and the LDS operands fit in a CTA's 160 KB
+XR = 7  # 16 B x pieces a thread has in flight (one shot): a row of the K slice is 32 threads x 7
+ONE_SHOT = 32
+MAX_ROWS = 96
+CK = 128  # K a streamed step
+CST = CK // 2 + 4  # i32 words an LDS row of a streamed step takes (as ``x_stride``)
+
+
+def n_lds(m):
+    """Operands of a wave (8 KB a CTA) that wait in LDS, what a CTA's 160 KB leave beside x: the registers do not hold
+    all 56 (4 VGPRs each)."""
+    return 4 if m <= ONE_SHOT else 13
+
+
+def _xd(m):
+    """Streamed steps in flight: one fewer where the sixth 16-row unit's sums take their registers."""
+    return 2 if m > 80 else 3
+
+
+def _rows(m):
+    """x rows a streamed step loads: the bucket's, in the 32 a round of threads takes."""
+    return (m + 31) // 32 * 32
 
 
 def x_stride(kt):
@@ -30,12 +49,13 @@ def x_stride(kt):
     return kt // 2 + 4
 
 
-def lds_words(bm, kt):
-    return bm * x_stride(kt), NL * WAVES * 256
+def lds_words(m, bm, kt):
+    x = bm * x_stride(kt) if m <= ONE_SHOT else 2 * _rows(m) * CST
+    return x, n_lds(m) * WAVES * 256
 
 
-def load_w(tid, w, n, k, n0, k0, kt, wl):
-    """The wave's operands of columns n0 + 16 wave .. of the tiled [n, k] weight, K k0 .. k0 + kt: ``NL`` into LDS
+def load_w(tid, w, n, k, n0, k0, kt, wl, nl):
+    """The wave's operands of columns n0 + 16 wave .. of the tiled [n, k] weight, K k0 .. k0 + kt: ``nl`` into LDS
     ``wl``, the others returned."""
     lane, wave = tid % 64, tid // 64
     rg = fx.min(n0 // 16 + wave, n // 16 - 1)
@@ -54,17 +74,90 @@ def load_w(tid, w, n, k, n0, k0, kt, wl):
             )
         )
 
-    first = [ld(i) for i in range(NL)]
+    # (at most eight in registers at a time: they are stored before the others are issued)
+    for i0 in range(0, nl, 8):
+        first = [ld(i) for i in range(i0, min(i0 + 8, nl))]
+        rocdl.sched_barrier(0)
+        for i, v in enumerate(first):
+            fx.ptr_store(v, wl + ((i0 + i) * WAVES + wave) * 256 + lane * 4)
+        rocdl.sched_barrier(0)
+    return [ld(i) for i in range(nl, kt // KM)]
+
+
+def _operand(tid, i, ops, wl):
+    nl = 56 - len(ops)
+    if i >= nl:
+        return ops[i - nl]
+    return fx.Vector(
+        fx.ptr_load(
+            wl + (i * WAVES + tid // 64) * 256 + (tid % 64) * 4,
+            result_type=fx.Vector.make_type(4, fx.Int32),
+        )
+    )
+
+
+def mma_stream(tid, x, ldx, m, bm, bn, k0, kt, ops, xl, wl, cl, lin):
+    """``mma`` for one row tile of more than ``ONE_SHOT`` rows: 16-row units wholly past row m are not made."""
+    assert bn == 16 * WAVES and m <= bm and kt % CK == 0
+    lane, wave = tid % 64, tid // 64
+    units, rows, steps, xd = (m + 15) // 16, _rows(m), kt // CK, _xd(m)
+    xr = rsrc(x, m * ldx * 2)  # rows past m read 0
+    row, p = tid // 16, tid % 16
+    src = (row * ldx + k0 + p * 8) // 2  # one address: the thread's rows are 32 apart, the steps 256 B
+
+    def load(j):
+        return [
+            fx.Vector(
+                bo.buffer_load(
+                    xr,
+                    src,
+                    vec_width=4,
+                    dtype=T.i32,
+                    soffset_bytes=i * 32 * ldx * 2 + j * CK * 2,
+                )
+            )
+            for i in range(rows // 32)
+        ]
+
+    def store(j, v):
+        dst = xl + row * CST + p * 4
+        for i in range(rows // 32):
+            fx.ptr_store(v[i], dst + ((j % 2) * rows + i * 32) * CST)
+
+    vec = fx.Vector.make_type(4, fx.Int32)
+    pend = {j: load(j) for j in range(min(xd, steps))}
     rocdl.sched_barrier(0)
-    for i in range_constexpr(NL):
-        fx.ptr_store(first[i], wl + (i * WAVES + wave) * 256 + lane * 4)
-    rocdl.sched_barrier(0)
-    return [ld(i) for i in range(NL, kt // KM)]
+    store(0, pend.pop(0))
+    if xd < steps:
+        pend[xd] = load(xd)
+    gpu.barrier()
+    acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(units)]
+    for j in range_constexpr(steps):
+        for q in range_constexpr(CK // KM):
+            a = _operand(tid, j * (CK // KM) + q, ops, wl).bitcast(fx.BFloat16)
+            for t in range_constexpr(units):
+                at = ((j % 2) * rows + t * 16 + lane % 16) * CST
+                xb = fx.Vector(
+                    fx.ptr_load(
+                        xl + at + q * (KM // 2) + (lane // 16) * 4, result_type=vec
+                    )
+                )
+                acc[t] = mfma_bf16(a, xb.bitcast(fx.BFloat16), acc[t])
+        rocdl.sched_barrier(0)
+        if j + 1 < steps:
+            store(j + 1, pend.pop(j + 1))
+            if j + 1 + xd < steps:
+                pend[j + 1 + xd] = load(j + 1 + xd)
+            rocdl.sched_barrier(0)
+            gpu.barrier()
+    _shuffle(
+        tid, lane, wave, [[a] for a in acc], cl, bm, bn, bm, 16, 0, wave, 0, lin
+    )
 
 
 def mma(tid, x, ldx, m, m0, bm, bn, k0, kt, ops, xl, wl, cl, lin):
     """The task once its x rows have landed: ``ops`` = ``load_w``'s; the finished tile goes to ``lin`` as ``mma_tile``'s."""
-    assert bn == 16 * WAVES and bm % 16 == 0 and bm <= MAX_ROWS
+    assert bn == 16 * WAVES and bm % 16 == 0 and bm <= ONE_SHOT
     lane, wave = tid % 64, tid // 64
     st = x_stride(kt)
     xr = rsrc(x, m * ldx * 2)  # rows past m read 0
@@ -94,12 +187,7 @@ def mma(tid, x, ldx, m, m0, bm, bn, k0, kt, ops, xl, wl, cl, lin):
     acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(bm // 16)]
     vec = fx.Vector.make_type(4, fx.Int32)
     for i in range_constexpr(kt // KM):
-        if i < NL:
-            a = fx.Vector(
-                fx.ptr_load(wl + (i * WAVES + wave) * 256 + lane * 4, result_type=vec)
-            )
-        else:
-            a = ops[i - NL]
+        a = _operand(tid, i, ops, wl)
         for t in range_constexpr(bm // 16):
             at = (t * 16 + lane % 16) * st + i * (KM // 2) + (lane // 16) * 4
             xb = fx.Vector(fx.ptr_load(xl + at, result_type=vec))

@@ -44,7 +44,8 @@ def _inp(b, L):
 
 
 def test_tiled_in_proj_only_where_its_operands_fit() -> None:
-    """OPT_IP_REG reads the tiled copy in buckets of up to 32 rows with a bf16 in_proj, and nowhere without the bit."""
+    """OPT_IP_REG reads the tiled copy in buckets of up to ``MAX_ROWS`` rows with a bf16 in_proj, and nowhere without
+    the bit; x and the operands that wait in LDS leave room for the CTA's other 3 KB."""
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
     from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
     from sgl_amd_mono.kimi_k31.gfx950.stages import ip_reg
@@ -54,7 +55,10 @@ def test_tiled_in_proj_only_where_its_operands_fit() -> None:
             inp = _inp(b, L)
             on = lay.in_proj_tiled(b, inp, wfmt.BF16, opt.OPT_IP_REG)
             assert on == (b <= ip_reg.MAX_ROWS), (b, L)
-            assert not on or (inp.bm >= b and 7168 // inp.ks == 256 * ip_reg.XR)
+            if on:
+                kt = 7168 // inp.ks
+                assert inp.bm >= b and kt == 256 * ip_reg.XR and kt % ip_reg.CK == 0
+                assert 4 * sum(ip_reg.lds_words(b, inp.bm, kt)) <= (160 - 3) << 10, b
             assert not lay.in_proj_tiled(b, inp, wfmt.BF16, opt.WIDE_OPT)
             assert not lay.in_proj_tiled(b, inp, wfmt.FP8, opt.OPT_IP_REG)
 
@@ -84,8 +88,8 @@ def test_wide_hands_each_bucket_its_in_proj(monkeypatch) -> None:
     pk = SimpleNamespace(w=dict(w_ip=row_major), w_ip_tiled=tiles, ip_fmt=wfmt.BF16)
     w = object.__new__(wide.Wide)
     w.L = 8
-    assert w._in_proj(pk, 16) is tiles and w._in_proj(pk, 32) is tiles
-    assert w._in_proj(pk, 40) is row_major
+    assert w._in_proj(pk, 16) is tiles and w._in_proj(pk, 64) is tiles
+    assert w._in_proj(pk, 128) is row_major
     monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT")
     assert w._in_proj(pk, 16) is row_major
 

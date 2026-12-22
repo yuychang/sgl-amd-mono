@@ -532,7 +532,7 @@ def kda_layer(
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
     kwl = kdaw.lds_floats(L)
-    rxw, rww = ip_reg.lds_words(gi.bm, kti) if ip_regs else (1, 1)
+    rxw, rww = ip_reg.lds_words(m, gi.bm, kti) if ip_regs else (1, 1)
 
     @fx.struct
     class AbLds:
@@ -1050,28 +1050,54 @@ def kda_layer(
                     if const_expr(ip_regs):
                         rl = st.reg.peek()
                         ops = ip_reg.load_w(
-                            tid, a3.w_ip, nin, H, n0, sk * kti, kti, rl.w.ptr
+                            tid,
+                            a3.w_ip,
+                            nin,
+                            H,
+                            n0,
+                            sk * kti,
+                            kti,
+                            rl.w.ptr,
+                            ip_reg.n_lds(m),
                         )
                         pre._rows_wait(
                             ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
                         )
                         mf._fine(cf, "ip x")
-                        ip_reg.mma(
-                            tid,
-                            xa,
-                            H,
-                            m,
-                            m0,
-                            gi.bm,
-                            gi.bn,
-                            sk * kti,
-                            kti,
-                            ops,
-                            rl.x.ptr,
-                            rl.w.ptr,
-                            cl,
-                            atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
-                        )
+                        rlin = atomic_lin(a3.ip_buf, nin, n0, m, nin, True)
+                        if const_expr(m <= ip_reg.ONE_SHOT):
+                            ip_reg.mma(
+                                tid,
+                                xa,
+                                H,
+                                m,
+                                m0,
+                                gi.bm,
+                                gi.bn,
+                                sk * kti,
+                                kti,
+                                ops,
+                                rl.x.ptr,
+                                rl.w.ptr,
+                                cl,
+                                rlin,
+                            )
+                        else:
+                            ip_reg.mma_stream(
+                                tid,
+                                xa,
+                                H,
+                                m,
+                                gi.bm,
+                                gi.bn,
+                                sk * kti,
+                                kti,
+                                ops,
+                                rl.x.ptr,
+                                rl.w.ptr,
+                                cl,
+                                rlin,
+                            )
                     else:
                         wpre = w_preload(
                             tid,
