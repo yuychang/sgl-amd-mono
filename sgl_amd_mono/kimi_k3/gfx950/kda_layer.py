@@ -84,6 +84,7 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
     x_direct: bool = False  # the KDA tasks' CTAs take x from memory straight into LDS
     # >= 0: no in_proj on the seam's CTAs, whose weights came only after it (``kda_run.KdaRunBuild.ahead``)
     ahead: int = -1
+    twin: bool = False  # timing checks: the same launch with a block that never runs, so another register allocation and layout
     mlp_seam_only: bool = False  # the seam K2's options name before K2 alone; K1's stays the 56 columns, its bits too
     drain: bool = False  # a timeline build that waits for in_proj's weights before x: ``kda.weights_out``
 
@@ -487,6 +488,7 @@ def build(key: KdaLayerBuild):
         + (f"_a{key.ahead}" if key.ahead >= 0 else "")
         + ("_drain" if key.drain else "")
         + ("_mlpseam" if key.mlp_seam_only else "")
+        + ("_twin" if key.twin else "")
     )
     def body(
         epoch: Int64, prefix_in: Int64, blocks: Int64, scratch: Int64, peers: Int64,
@@ -549,6 +551,9 @@ def build(key: KdaLayerBuild):
             )  # fmt: skip
             if bid < ctas:
                 attention(c1, bid)
+            if const_expr(key.twin):  # noqa: SIM102 (traced: `and` does not combine traced values)
+                if bid < 0:
+                    kda.gemv_two(c1, 0)
             in_proj(c1, bid, ctas, key.ahead)
             kda.kda_tasks(c1, on, c1["tls"])
             # ---------------------------------------------------- K2
