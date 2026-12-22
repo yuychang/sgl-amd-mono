@@ -96,6 +96,9 @@ INDEX_SPLIT = os.environ.get("SGLANG_AMD_MONO_K3_INDEX_SPLIT", "0") == "1"
 # SGLANG_AMD_MONO_K3_SPARSE_CORE=1: at DCP1, the 8-row verify step's sparse attention, V absorb and
 # output gate as one launch (gfx950/attention/sparse_core.py). Off until it is served.
 SPARSE_CORE = os.environ.get("SGLANG_AMD_MONO_K3_SPARSE_CORE", "0") == "1"
+# SGLANG_AMD_MONO_K3_DSA_CORE=1: both of the above as one launch (gfx950/attention/dsa_core.py), in
+# their place where they are on too. Off until it is served.
+DSA_CORE = os.environ.get("SGLANG_AMD_MONO_K3_DSA_CORE", "0") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
 # SGLANG_AMD_MONO_K3_TILED=0/1, default on at DCP1 only: the narrow launches read their bf16
@@ -825,9 +828,11 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
             p.tp_rank,
         )
     built = _Built(model, runner, layers, batches)
-    if INDEX_SPLIT:
+    if DSA_CORE:
+        built.dsa_core = _build_dsa_core(layers, runner, p.tp_group.cpu_group)
+    if INDEX_SPLIT and built.dsa_core is None:
         built.index_split = _build_index_split(layers, runner, p.tp_group.cpu_group)
-    if SPARSE_CORE:
+    if SPARSE_CORE and built.dsa_core is None:
         built.sparse_core = _build_sparse_core(layers, runner, p.tp_group.cpu_group)
     return built
 
@@ -856,6 +861,21 @@ def _build_sparse_core(by_width: dict, runner, group):
         logger.warning("monokernel: no one-launch sparse attention: %s", why)
         return None
     return host.SparseCore(runner, group)
+
+
+def _build_dsa_core(by_width: dict, runner, group):
+    """The joined index select and attention of the MAX_ROWS-row step, or None, logged, where
+    a rank cannot run it. Collective."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import dsa_core_host as host
+    from sgl_amd_mono.kimi_k3.gfx950.attention import index_split_host
+
+    packed = by_width.get(MAX_ROWS, {})
+    layers = [p.module for p in packed.values() if p.mla is not None]
+    why = index_split_host.agreed(host.refusal(layers), group)
+    if why is not None:
+        logger.warning("monokernel: no joined DSA launch: %s", why)
+        return None
+    return host.DsaCore(runner, index_split_host.table_width(layers), group)
 
 
 def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
@@ -1009,6 +1029,8 @@ NUMERICS = Numerics(
         # the same slots. The formats and the places it rounds are theirs, the sums run in
         # another order: 98.0% to 99.97% of the values bit-equal, rel at most 5.1e-4 on 8x MI355X.
         "sparse_core.core.rel": 0.001,
+        # The joined launch: the bits sparse_core gives on the slots it reports.
+        "dsa_core.core.max_abs": 0.0,
         # The seam: slice, gate, mix, then the FFN input norm. Also exact.
         "k2.x.cosine": 1.0 - 1e-7,
         # The same two on a Quark FP8 o_proj (check_k2 --o-proj fp8*). Not exact:
@@ -1534,6 +1556,7 @@ class _Built:
 
     index_split = None  # index_split_host.IndexSplit, under INDEX_SPLIT
     sparse_core = None  # sparse_core_host.SparseCore, under SPARSE_CORE
+    dsa_core = None  # dsa_core_host.DsaCore, under DSA_CORE: in place of the two above
 
     def __init__(self, model, runner, by_width: dict, k1_by_width: dict) -> None:
         self.model = model
@@ -1766,6 +1789,11 @@ class _Built:
         attn.indexer.__dict__["_mono_pre"] = {
             "q": out["idx_q"], "k": out["idx_k"], "w": out["idx_w"],
         }  # fmt: skip
+        settled = None
+        if self.dsa_core is not None and rows == MAX_ROWS:
+            topk, attend, settled = self.dsa_core.hooks_of(packed.i, attn, out["gate"])
+            attn.indexer.__dict__["_mono_topk"] = topk
+            attn.attn_mqa.__dict__["_mono_sparse"] = attend
         if self.index_split is not None and rows == self.index_split.rows:
             attn.indexer.__dict__["_mono_topk"] = self.index_split.topk_of(packed.i)
         if self.sparse_core is not None and rows == MAX_ROWS:
@@ -1773,7 +1801,10 @@ class _Built:
                 packed.i, attn, out["gate"]
             )
         try:
-            return self._pre_o_proj(layer, x, forward_batch, zero_allocator)
+            core = self._pre_o_proj(layer, x, forward_batch, zero_allocator)
+            if settled is not None:
+                settled()
+            return core
         finally:
             attn.__dict__.pop("_mono_pre", None)
             attn.indexer.__dict__.pop("_mono_pre", None)
