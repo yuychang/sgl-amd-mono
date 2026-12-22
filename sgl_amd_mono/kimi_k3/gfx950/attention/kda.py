@@ -45,6 +45,7 @@ from flydsl.expr.typing import Int32, Int64, T
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
+    bf2_f32,
     butterfly,
     hw_exp2,
     hw_rsq,
@@ -566,7 +567,11 @@ def kda_stage_late(c, k, req, h, ch):
         for q in range(4)
     ]
     k["aa"] = hw_exp2(ld_f32(a["a_log"], h) * fx.Float32(LOG2E))
-    k["on_w"] = ld_bf(a["on_w"], ch * VCH + tid % VCH)
+    if c.get("put_core") is not None:
+        # ``kda_norm`` then takes two channels a thread
+        k["on_w"] = bf2_f32(ld_i32(a["on_w"], ch * VCH // 2 + tid % (VCH // 2)))
+    else:
+        k["on_w"] = ld_bf(a["on_w"], ch * VCH + tid % VCH)
     k["dtb"] = fx.Vector(
         bo.buffer_load(
             rsrc(a["dt_bias"]),
@@ -793,11 +798,35 @@ def kda_conv_store(c, k):
 
 
 @flyc.jit
+def _norm_put_core(c, k, req, h, ch, g2):
+    """``kda_norm``'s outputs, two adjacent channels a thread, as one tagged pair."""
+    L, tid = c["L"], c["tid"]
+    put_core, on_w = c["put_core"], k["on_w"]
+    if tid < L * (VCH // 2):
+        j = tid // (VCH // 2)
+        e = 2 * (tid % (VCH // 2))
+        ss = fx.ptr_load(c["nrm"] + j * NVCH)
+        for q in range_constexpr(1, NVCH):
+            ss = ss + fx.ptr_load(c["nrm"] + (j * NVCH + q))
+        r = hw_rsq(ss * fx.Float32(1.0 / HD) + fx.Float32(c["onorm_eps"]))
+        ys = [
+            fx.ptr_load(c["ol"] + (j * VCH + e + d))
+            * r
+            * on_w[d]
+            * sigmoid(fx.ptr_load(c["fa"] + (g2 + j * VCH + e + d)))
+            for d in range(2)
+        ]
+        put_core(req * L + j, h * NVCH + ch, e, ys)
+
+
+@flyc.jit
 def kda_norm(c, k, req, h, ch):
     """Rows 16 ch ..: gated RMSNorm over the head's 128 (every chunk's partial,
-    summed in chunk order; g2 from ``kda_front``'s poll) -> core_out."""
+    summed in chunk order; g2 from ``kda_front``'s poll) -> core_out, or, in the
+    launch that goes on to o_proj (``put_core``), its CORE pairs."""
     L, tid = c["L"], c["tid"]
     a = c["args"]
+    put_core = c.get("put_core")
     g2 = pin_layout(L)["g2"][1]
     if tid < L * VCH:
         j = tid // VCH
@@ -809,23 +838,28 @@ def kda_norm(c, k, req, h, ch):
             fx.ptr_store(f32_of(got[0][0]), c["nrm"] + (j * NVCH + q2))
             fx.ptr_store(f32_of(got[0][1]), c["nrm"] + (j * NVCH + q2 + 1))
     gpu.barrier()
-    if tid < L * VCH:
-        j = tid // VCH
-        e = tid % VCH
-        vr = ch * VCH + e
-        ss = fx.ptr_load(c["nrm"] + j * NVCH)
-        for q in range_constexpr(1, NVCH):
-            ss = ss + fx.ptr_load(c["nrm"] + (j * NVCH + q))
-        r = hw_rsq(ss * fx.Float32(1.0 / HD) + fx.Float32(c["onorm_eps"]))
-        y = (
-            fx.ptr_load(c["ol"] + (j * VCH + e))
-            * r
-            * k["on_w"]
-            * sigmoid(fx.ptr_load(c["fa"] + (g2 + j * VCH + e)))
-        )
-        bo.buffer_store(
-            y.to(fx.BFloat16), rsrc(a["core_out"]), (req * L + j) * PROJ + h * HD + vr
-        )
+    if const_expr(put_core is not None):
+        _norm_put_core(c, k, req, h, ch, g2)
+    else:  # noqa: PLR5501 (a traced `if` under a compile-time `else`)
+        if tid < L * VCH:
+            j = tid // VCH
+            e = tid % VCH
+            vr = ch * VCH + e
+            ss = fx.ptr_load(c["nrm"] + j * NVCH)
+            for q in range_constexpr(1, NVCH):
+                ss = ss + fx.ptr_load(c["nrm"] + (j * NVCH + q))
+            r = hw_rsq(ss * fx.Float32(1.0 / HD) + fx.Float32(c["onorm_eps"]))
+            y = (
+                fx.ptr_load(c["ol"] + (j * VCH + e))
+                * r
+                * k["on_w"]
+                * sigmoid(fx.ptr_load(c["fa"] + (g2 + j * VCH + e)))
+            )
+            bo.buffer_store(
+                y.to(fx.BFloat16),
+                rsrc(a["core_out"]),
+                (req * L + j) * PROJ + h * HD + vr,
+            )
     gpu.barrier()
 
 

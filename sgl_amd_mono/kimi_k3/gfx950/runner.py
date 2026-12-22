@@ -24,7 +24,7 @@ class K3MonoRunner:
     """
 
     def __init__(self, tp: int, rank: int, group, device) -> None:
-        from sgl_amd_mono.kimi_k3.gfx950 import layer
+        from sgl_amd_mono.kimi_k3.gfx950 import kda_layer, layer
         from sgl_amd_mono.kimi_k3.gfx950.stages import moe
 
         self.tp, self.rank, self.device = tp, rank, device
@@ -32,8 +32,8 @@ class K3MonoRunner:
         # through first, compiled into this rank's build key
         self.fault_site, self.fault_after = guard.fault_injection(rank) or (0, 0)
         # The launches run one after another, so one buffer the widest of them
-        # fits, then K2's tagged x rows.
-        self.scratch_bytes = (layer.scratch_alloc_bytes() + 255) // 256 * 256
+        # fits, then K2's tagged x rows, then the merged KDA layer's K1 half.
+        self.scratch_bytes = (kda_layer.scratch_alloc_bytes() + 255) // 256 * 256
         # The hand-off mailboxes uncached, as GLM-5.3-Flash's: a consumer reads a
         # line at its home memory, not through the producer XCD's L2. A one-rank
         # peer buffer, never freed while the process lives (see PeerBuffer).

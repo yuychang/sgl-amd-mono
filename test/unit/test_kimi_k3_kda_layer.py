@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The merged KDA layer launch (``kimi_k3/gfx950/kda_layer.py``) on CPU: its o_proj
+placement, its CORE hand-off, its scratch and which builds it takes."""
+
+import dataclasses
+
+import msgspec
+import pytest
+
+pytest.importorskip("flydsl")
+
+from sgl_amd_mono.kimi_k3 import MAX_BLOCKS, MAX_ROWS  # noqa: E402
+from sgl_amd_mono.kimi_k3.gfx950 import kda_layer as kl  # noqa: E402
+from sgl_amd_mono.kimi_k3.gfx950 import layer as k2  # noqa: E402
+from sgl_amd_mono.kimi_k3.gfx950.attention import kda  # noqa: E402
+from sgl_amd_mono.kimi_k3.gfx950.stages import moe, oproj  # noqa: E402
+
+
+def _keys(nblocks=3, write=False, rows=8):
+    k1 = kda.KdaPreBuild(
+        tokens=rows, qlen=rows, nblocks=nblocks, delta=False,
+        state_len=rows + kda.CONV_W - 1, ring=True, write_idx=nblocks if write else -1,
+    )  # fmt: skip
+    return k1, k2.K2Build(
+        tokens=rows, nblocks=nblocks + write, reset=write, opt=k2.K2_OPT, guint=True
+    )
+
+
+def test_every_o_proj_task_runs_once_and_the_critical_ctas_take_the_fewest():
+    tasks = {
+        bid: [
+            t
+            for j in range(kl.O_ROUNDS)
+            if (t := kl.oproj_first(bid) + kl.O_N * j) < oproj.OTASKS
+        ]
+        for bid in range(kl.O0, kl.O1)
+    }
+    assert sorted(t for ts in tasks.values() for t in ts) == list(range(oproj.OTASKS))
+    assert {len(ts) for ts in tasks.values()} == {2, 3}
+    routers_and_latents = range(k2.E0, kl.E_END)
+    assert all(b in routers_and_latents for b, ts in tasks.items() if len(ts) == 2)
+
+
+def test_core_is_written_once_and_the_gate_word_is_each_tasks_last():
+    # what kda._norm_put_core puts: a pair a (token, two adjacent channels)
+    writes = {
+        (t, task, e): kl.core_elem(t, task, e) // 2
+        for t in range(MAX_ROWS)
+        for task in range(kl.KDA_TASKS)
+        for e in range(0, kda.VCH, 2)
+    }
+    pairs = MAX_ROWS * kda.PROJ // 2
+    assert sorted(writes.values()) == list(range(pairs))
+    gate = {kl.core_elem(MAX_ROWS - 1, t, kda.VCH - 2) // 2 for t in range(kl.KDA_TASKS)}
+    assert len(gate) == kl.KDA_TASKS and gate <= set(writes.values())
+    _, nbytes = kl.scratch_layout()["core"]
+    assert nbytes == pairs * 8
+
+
+def test_the_k1_halfs_scratch_meets_no_other_launchs():
+    lay = kl.scratch_layout()
+    spans = sorted((o, o + n) for o, n in lay.values())
+    assert spans[0][0] >= k2.scratch_alloc_bytes()
+    assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    assert spans[-1][1] <= kl.scratch_alloc_bytes()
+    for rows in range(1, MAX_ROWS + 1):
+        for nb in range(1, MAX_BLOCKS + 1):
+            own = kda.scratch_layout(_keys(nblocks=nb, rows=rows)[0])
+            assert all(own[n][1] <= lay[n][1] for n in own), (rows, nb)
+
+
+def test_the_lds_fits_a_workgroup():
+    s = MAX_ROWS
+    xrow = kda.HIDDEN + kda.LDS_PAD
+    stage = s * xrow * 2 + 2 * kda.GACC * 4
+    route = (s * 2 * moe.TOPK + moe.E + moe.MAX_U * 9 + kl.WAVES) * 4
+    assert kl.WAVES * 64 * 4 * 4 + route + stage + kl.TL_POINTS * 8 <= 160 * 1024
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_it_takes_the_served_builds(write):
+    assert kl.supported(*_keys(write=write))
+
+
+@pytest.mark.parametrize(
+    "k1_change, k2_change",
+    [
+        (dict(ring=False), {}),
+        (dict(init_committed=True), {}),
+        (dict(qlen=4), {}),
+        ({}, dict(nblocks=4)),
+        ({}, dict(reset=True)),
+        ({}, dict(opt=0)),
+        ({}, dict(ofmt=oproj.O_FP8)),
+        ({}, dict(reduce=False)),
+    ],
+)
+def test_it_refuses_a_build_it_does_not_reproduce(k1_change, k2_change):
+    k1, kk = _keys()
+    k1 = dataclasses.replace(k1, **k1_change)
+    assert not kl.supported(k1, msgspec.structs.replace(kk, **k2_change))
