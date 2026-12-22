@@ -472,7 +472,7 @@ def stage_send(c, tag):
             fx.ptr_store(k, comp + (2 * off + 1))
         off = off + hit.select(fx.Int32(1), fx.Int32(0))
     _lds_barrier()
-    base = (s * c["leaves"] + c["leaf"]) * c["entry_quads"]
+    entry = s * c["leaves"] + c["leaf"]
 
     def pair(e):
         """Keys e and e + 1 (past the count: whatever the words hold)."""
@@ -485,13 +485,12 @@ def stage_send(c, tag):
             words = pair(fx.max(2 * rt - 1, fx.Int32(0)))
             head = [total, fx.ptr_load(comp), fx.ptr_load(comp + 1)]
             words = [(rt == 0).select(h, w) for h, w in zip(head, words)]
-            _push_quad(c, "keys", base + rt, words, tag)
+            _push_quad(c, "keys", ip.key_quad(entry, rt, c["entries"]), words, tag)
         more = fx.max(total - (INLINE - 1), fx.Int32(0)) >> 1
         for k in range(rt, more, fx.Int32(ROW_THREADS)):
             k = fx.Int32(k)
-            _push_quad(
-                c, "keys", base + INLINE_QUADS + k, pair(INLINE + 2 * k), tag
-            )
+            at = ip.key_quad(entry, INLINE_QUADS + k, c["entries"])
+            _push_quad(c, "keys", at, pair(INLINE + 2 * k), tag)
 
 
 @flyc.jit
@@ -511,7 +510,7 @@ def stage_head(c, tag):
     mask = (1 << IDX_BITS) - 1
     words = _poll_quads(
         keys,
-        [(s * leaves + tid) * c["entry_quads"] + q for q in range(INLINE_QUADS)],
+        [ip.key_quad(s * leaves + tid, q, c["entries"]) for q in range(INLINE_QUADS)],
         tag,
         CM_SYS,
     )
@@ -558,7 +557,7 @@ def stage_head(c, tag):
             k = x - fx.ptr_load(c["leaf_tab"] + leaf)
             e = fx.ptr_load(c["leaf_tab"] + (leaves + leaf)) + 2 * k
             left = fx.ptr_load(c["leaf_tab"] + (2 * leaves + leaf)) - INLINE - 2 * k
-            at = (s * leaves + leaf) * c["entry_quads"] + INLINE_QUADS + k
+            at = ip.key_quad(s * leaves + leaf, INLINE_QUADS + k, c["entries"])
             got = _poll_quads(keys, [at], tag, CM_SYS)
             _store_key(c, left > 0, e, got[0], got[2] & mask, leaf)
             _store_key(c, left > 1, e + 1, got[1], (got[2] >> IDX_BITS) & mask, leaf)
@@ -806,7 +805,7 @@ def build(key: IndexSplitBuild):
                 "r": tid // ROW_THREADS, "rt": tid % ROW_THREADS, "head_row": s0 + cta,
                 "leaf": leaf, "leaves": leaves, "leaf_keys": key.leaf_keys,
                 "leaf_pages": uniform(ip.pages_on(leaf, (longest + PAGE - 1) >> 6, leaves)),
-                "table_pages": cap >> 6, "entry_quads": key.entry_quads, "hist_words": hist_words, "ends": ends,
+                "table_pages": cap >> 6, "entries": key.rows * leaves, "hist_words": hist_words, "ends": ends,
                 "on": on, "tls": tls, "own": load_ptr64(exchange, rank),
                 "bases": peer_bases(exchange, RANKS),
                 "at": {n: fx.Int64(o) for n, (o, _) in layout.items()},

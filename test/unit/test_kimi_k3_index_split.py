@@ -39,6 +39,15 @@ def test_the_served_shape_fits_the_words_that_carry_it():
     assert all(o + n <= p for (o, n), (p, _) in zip(spans, spans[1:]))
 
 
+def test_every_key_quad_has_its_own_place_and_the_inline_ones_lie_together():
+    entries = KEY.rows * KEY.leaves
+    e, q = np.meshgrid(np.arange(entries), np.arange(KEY.entry_quads), indexing="ij")
+    at = ip.key_quad(e, q, entries)
+    assert np.array_equal(np.sort(at, axis=None), np.arange(at.size))
+    assert at.size * 16 == ip.region_layout(KEY)["keys"][1]
+    assert at[:, : ip.INLINE_QUADS].max() == entries * ip.INLINE_QUADS - 1
+
+
 @pytest.mark.parametrize("rows, pages", [(4, 33), (16, 33), (8, 0), (8, 64)])
 def test_other_shapes_are_refused(rows, pages):
     assert not ip.supported(rows, pages)

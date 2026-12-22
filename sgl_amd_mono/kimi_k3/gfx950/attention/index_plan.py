@@ -47,6 +47,7 @@ M_FIRST, M_KEY, M_POS = 0, 1, 2
 MAX_LEVELS = 8  # the tag's level field; a row takes at most 5 (test_kimi_k3_index_split.py)
 
 assert WAVES % ROW_GROUP == 0 and SLOTS % 3 == 0 and BINS % THREADS == 0
+assert INLINE_QUADS == 4  # key_quad
 assert BINS <= 1 << (32 - COUNT_BITS - 1)
 
 
@@ -78,8 +79,9 @@ class IndexSplitBuild(msgspec.Struct, frozen=True):
 
     @property
     def entry_quads(self) -> int:
-        """Quads of a leaf's keys: the inline ones, then two keys a quad."""
-        return INLINE_QUADS + (self.leaf_keys - INLINE + 1) // 2
+        """Quads of a leaf's keys: the inline ones, then two keys a quad; whole blocks."""
+        quads = INLINE_QUADS + (self.leaf_keys - INLINE + 1) // 2
+        return -(-quads // INLINE_QUADS) * INLINE_QUADS
 
 
 def supported(rows: int, pages: int) -> bool:
@@ -129,6 +131,15 @@ def region_layout(key: IndexSplitBuild) -> dict:
 
 def exchange_bytes(key: IndexSplitBuild) -> int:
     return max(o + n for o, n in region_layout(key).values())
+
+
+def key_quad(entry, q, entries):
+    """Where the ``keys`` region holds quad ``q`` of ``entry`` = row * leaves + leaf, one of
+    ``entries``: every entry's inline quads first, then every entry's next INLINE_QUADS, ..
+
+    An entry's quads in one run would put the inline ones, all most leaves send, 17 KB apart over
+    the whole region: on MI355X the last of them then arrived 5.9 us after it was sent, not 2.1."""
+    return ((q >> 2) * entries + entry) * INLINE_QUADS + (q & 3)
 
 
 # ---------------------------------------------------------------- pages
