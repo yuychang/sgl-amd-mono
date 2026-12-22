@@ -1054,13 +1054,20 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Tensor:
     """Run ``DFlashAttention`` up to (excluding) ``o_proj``, returning local ``[m, KO]``."""
     qkv, _ = attn.qkv_proj(hidden_states)
+    kv_store = None
     if attn.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
         from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 
-        kv_out = (
-            qkv.new_empty((qkv.shape[0], attn.kv_size)),
-            qkv.new_empty((qkv.shape[0], attn.kv_size)),
-        )
+        # Set where the kernel can also store K and V in the cache; they then stay in qkv's rows.
+        if hasattr(attn, "fused_kv_store"):  # SGLang may be older
+            kv_store = attn.fused_kv_store(forward_batch)
+        if kv_store is None:
+            k = qkv.new_empty((qkv.shape[0], attn.kv_size))
+            v = torch.empty_like(k)
+            kv_args = {"kv_out": (k, v)}
+        else:
+            _, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+            kv_args = {"kv_store": kv_store}
         q = qkv.new_empty((qkv.shape[0], attn.q_size))
         table_qk_norm_rope_(
             qkv,
@@ -1072,10 +1079,9 @@ def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Ten
             attn.num_kv_heads,
             attn.head_dim,
             attn.q_norm.variance_epsilon,
-            kv_out=kv_out,
             q_out=q,
+            **kv_args,
         )
-        k, v = kv_out
     else:
         from sglang.srt.models.dflash import apply_qk_norm
 
@@ -1089,7 +1095,8 @@ def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Ten
             allow_inplace=not attn.use_gemma_norm,
         )
         q, k = attn.rotary_emb(positions, q, k)
-    kwargs = {} if attn.save_kv_cache else {"save_kv_cache": False}
+    save = attn.save_kv_cache and kv_store is None
+    kwargs = {} if save else {"save_kv_cache": False}
     return attn.attn(q, k, v, forward_batch, **kwargs)
 
 
@@ -1344,17 +1351,24 @@ class _Draft:
         self._layers = tuple(model.layers) if layers is None else tuple(layers)
         self._reported_keys = set()
 
-    def _report_capture(self, key):
+    def _report_capture(self, key, forward_batch):
         if not torch.cuda.is_current_stream_capturing() or key in self._reported_keys:
             return
         self._reported_keys.add(key)
+        attns = [layer.self_attn for layer in self._layers]
         logger.info(
             "monokernel %s on gfx950 runs %s steps of batch size %d x %d tokens "
-            "in a captured graph",
+            "in a captured graph; the norm kernel stores K and V in %d of %d layers",
             SPEC.name,
             key.forward_mode,
             key.batch_size,
             key.tokens_per_request,
+            sum(
+                hasattr(attn, "fused_kv_store")
+                and attn.fused_kv_store(forward_batch) is not None
+                for attn in attns
+            ),
+            len(attns),
         )
 
     def forward(self, plan, *args, **kwargs):
@@ -1432,7 +1446,7 @@ class _Draft:
                 )
                 hidden = self.runner.launch_layer(i, rows, attn_out, res0, stream)
             hidden = self.model.output_adapter(hidden)
-            self._report_capture(plan_key)
+            self._report_capture(plan_key, forward_batch)
         return LogitsProcessorOutput(
             next_token_logits=None,
             hidden_states=hidden,

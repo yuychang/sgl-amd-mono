@@ -661,6 +661,52 @@ def test_model_disable_reasons_gpu():
         )
 
 
+@pytest.mark.parametrize("save_kv_cache", [True, False])
+@pytest.mark.parametrize("fused", [True, False, None])
+def test_attention_prefix_stores_k_and_v_once(fused, save_kv_cache):
+    """Either the norm kernel or the backend stores K and V; fused=None: an SGLang without the choice."""
+    qkv = torch.arange(7 * 1024).view(7, 1024).to(torch.bfloat16)
+    store, seen = (object(), object(), object()), {}
+
+    def norm(rows, *args, **kwargs):
+        assert rows is qkv
+        seen["norm"] = kwargs
+
+    def attention(q, k, v, forward_batch, **kwargs):
+        seen.update(q=q, k=k, v=v, attention=kwargs)
+        return q
+
+    attn = SimpleNamespace(
+        qkv_proj=lambda hidden: (qkv, None),
+        use_table_qk_norm_rope=True,
+        q_size=dpm.KO,
+        kv_size=128,
+        q_norm=SimpleNamespace(weight=None, variance_epsilon=dpm.EPS),
+        k_norm=SimpleNamespace(weight=None),
+        rotary_emb=SimpleNamespace(cos_sin_cache=None),
+        num_heads=12,
+        num_kv_heads=2,
+        head_dim=64,
+        save_kv_cache=save_kv_cache,
+        attn=attention,
+    )
+    if fused is not None:
+        attn.fused_kv_store = lambda forward_batch: store if fused else None
+    with patch("sglang.kernels.ops.attention.table_qk_norm_rope.table_qk_norm_rope_", norm):
+        draft._attn_pre_o_proj(attn, None, None, None)
+
+    assert seen["norm"]["q_out"] is seen["q"]
+    if fused:
+        assert seen["norm"]["kv_store"] is store and "kv_out" not in seen["norm"]
+        assert torch.equal(torch.cat([seen["k"], seen["v"]], 1), qkv[:, dpm.KO :])
+        assert seen["k"].untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr()
+    else:
+        assert "kv_store" not in seen["norm"]
+        assert all(a is b for a, b in zip(seen["norm"]["kv_out"], (seen["k"], seen["v"])))
+    backend_stores = save_kv_cache and not fused
+    assert seen["attention"] == ({} if backend_stores else {"save_kv_cache": False})
+
+
 def test_fault_injection_does_not_reuse_the_serving_kernel():
     clean, _ = dpm.build_draft_post_mlp(7)
     stalled, _ = dpm.build_draft_post_mlp(7, fault_site=1, fault_after=2)
@@ -940,6 +986,7 @@ def test_build_votes_and_draft_forward_routing():
         assert len(calls) == 1 + draft.NUM_LAYERS
         report.assert_not_called()
         capturing.return_value = True
+        model.layers[0].self_attn.fused_kv_store = lambda forward_batch: object()
         wrapped.forward(None, None, pos7, None, input_embeds=x_ok)
         report.assert_not_called()
         model._embed_cast_dtype = torch.bfloat16
@@ -957,7 +1004,8 @@ def test_build_votes_and_draft_forward_routing():
             (model.output_adapter, torch.bfloat16, False),
         ] * 2
         report.assert_called_once()
-        assert report.call_args.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
+        key, stored = (draft.SPEC.name, "target_verify", 1, 7), (1, draft.NUM_LAYERS)
+        assert report.call_args.args[1:] == (*key, *stored)
     assert out.next_token_logits is None
     assert torch.all(out.hidden_states == 5.0)
 
