@@ -55,6 +55,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_ROUTER_TILES,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
+    OPT_TAIL_WRAP,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
 )
@@ -291,7 +292,7 @@ def dsa_post(
     n_g = mf.route_groups(m)
     tail_grp = bool(tmode)
     assert router or tail_grp == mf.groups_apply(
-        opt & mf.groups_bit(m), m, sort, n_f, n_s
+        opt & mf.groups_bit(m), m, sort, n_f, n_s, bool(opt & OPT_TAIL_WRAP)
     )
     sd_place = bool(sd_base)
     if tail_grp:
@@ -305,6 +306,7 @@ def dsa_post(
         | (topk_bit if topk_slim else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
         | (mf.groups_bit(m) if tail_grp else 0)
+        | (OPT_TAIL_WRAP if tail_grp and m > mf.GROUP_MAX_ROWS else 0)
         | (OPT_PAD_SKIP if ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
         | (opt & (OPT_POLL_FENCE | OPT_POLL_APART | OPT_NORM_AHEAD))

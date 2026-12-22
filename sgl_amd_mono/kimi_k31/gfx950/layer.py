@@ -68,6 +68,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_ROUTER_TILES,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
+    OPT_TAIL_WRAP,
     OPT_X_DIRECT,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
@@ -445,7 +446,7 @@ def kda_layer(
     n_g = mf.route_groups(m)
     tail_grp = bool(tmode)
     assert router or tail_grp == mf.groups_apply(
-        opt & mf.groups_bit(m), m, sort, n_f, n_s
+        opt & mf.groups_bit(m), m, sort, n_f, n_s, bool(opt & OPT_TAIL_WRAP)
     )
     sd_place = bool(sd_base)
     if tail_grp:
@@ -518,6 +519,7 @@ def kda_layer(
         | (OPT_HEADS_EARLY if heads_early else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
         | (mf.groups_bit(m) if tail_grp else 0)
+        | (OPT_TAIL_WRAP if tail_grp and m > mf.GROUP_MAX_ROWS else 0)
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
         | (OPT_IP_REG if ip_regs else 0)
@@ -929,6 +931,7 @@ def kda_layer(
             if const_expr(heads_early):
                 # tasks 0 .. ne_tasks - 1: the early column tiles in two row halves; then the other tiles whole
                 bmh = gi.bm // 2
+                wmh, wnh = (2, 4) if bmh % 32 == 0 else (1, 8)
                 for task in range(bid, ne_tasks + 4 * nn_ct * gi.ks, BLOCKS):
                     a3 = ka("w_ip", "ip_buf", "cnt", "scratch")
                     if task < ne_tasks:
@@ -961,8 +964,8 @@ def kda_layer(
                             kti,
                             bmh,
                             gi.bn,
-                            2,
-                            4,
+                            wmh,
+                            wnh,
                             lds.xs.ptr,
                             lds.ws.ptr,
                             None,

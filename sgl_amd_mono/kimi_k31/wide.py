@@ -237,6 +237,13 @@ FIT_FRONT = ((97, 128, "128:96:4:2:8"),)
 # a wave): the launch -1.1 us at 48 rows, -0.6 at 60 (KDA layer). 64-column tiles would be 264 tasks.
 FIT_FRONT_SMALL = ((33, 64, "64:96:4:2:8"),)
 
+# OPT_FRONT_FIT (kimi_k31.opt): 129 .. 192 rows took two 96-row tiles a column tile of 128 columns, so a front task read
+# 459 KB of weights and every byte twice. One row tile of half the columns: 230 KB a task, the K slices as before.
+FIT_FRONT_WIDE = ((129, 160, "160:64:2:4:4"), (161, 192, "192:64:4:2:4"))
+# OPT_INP_FIT (kimi_k31.opt): a 192-row tile's 4 x 2 waves make 3 x 4 MFMA units each and those of its last 48 rows none
+# up to 144 rows; a 160-row tile's 2 x 4 waves 5 x 2. The K slices as before.
+FIT_INP = ((129, 160, "160:128:2:4:4"),)
+
 
 def _row_override(
     b: int, ranges: tuple[tuple[int, int, str], ...], default: str
@@ -303,6 +310,8 @@ def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
     from sgl_amd_mono.kimi_k31.opt import (
         OPT_FRONT_COLS,
         OPT_FRONT_COLS_SMALL,
+        OPT_FRONT_FIT,
+        OPT_INP_FIT,
         OPT_ROW_FIT,
     )
 
@@ -342,7 +351,12 @@ def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
             _row_override(b=b, ranges=FIT_FRONT_SMALL, default=front),
             sdown,
         )
-    return cfgs
+    up, inp, oproj, front, sdown = cfgs
+    if opt & OPT_FRONT_FIT:
+        front = _row_override(b=b, ranges=FIT_FRONT_WIDE, default=front)
+    if opt & OPT_INP_FIT:
+        inp = _row_override(b=b, ranges=FIT_INP, default=inp)
+    return up, inp, oproj, front, sdown
 
 
 def widths_at(L: int, *, use_env: bool = True) -> tuple:
