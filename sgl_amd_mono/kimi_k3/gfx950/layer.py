@@ -170,6 +170,9 @@ OPT_ROUTE8 = 1 << 28
 # the wait on the quantized latent, not after (lightseekorg/tokenspeed#4385).
 # The same bits.
 OPT_TABLE_FIRST = 1 << 29
+# an o_proj or shared-down task waits for the next one's weights before it pushes, not after: gfx9 counts
+# loads and stores together, so the later wait also held for the pushes' acknowledgements. The same bits
+OPT_SETTLE = 1 << 30
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -334,8 +337,9 @@ def _oproj(c, gi):
     ops = [k2a.o_loads(c, gi + O_N * j) for j in range(O_ROUNDS)]
     k2a.load_core(c)
     mark(c, 25)
+    settle = c.get("settle", False)
     for j in range_constexpr(O_ROUNDS):
-        k2a.stage_o(c, gi + O_N * j, ops[j])
+        k2a.stage_o(c, gi + O_N * j, ops[j], settle=settle and j == 0)
         if const_expr(j == 0):
             mark(c, 26)
 
@@ -350,8 +354,9 @@ def _oproj_ordered(c, gi):
     ops += [k2a.o_loads(c, gi + O_N * j) for j in range(1, O_ROUNDS)]
     k2a.core_store(c, core)
     mark(c, 25)
+    settle = c.get("settle", False)
     for j in range_constexpr(O_ROUNDS):
-        k2a.stage_o(c, gi + O_N * j, ops[j])
+        k2a.stage_o(c, gi + O_N * j, ops[j], settle=settle and j == 0)
         if const_expr(j == 0):
             mark(c, 26)
 
@@ -684,6 +689,7 @@ def build(key: K2Build):
             if const_expr(key.opt & OPT_TAG_X):
                 c["xt"] = sreg(scratch, tag_offset(), "xt")
             c["sent_ar"] = bool(key.opt & OPT_SENT)
+            c["settle"] = bool(key.opt & OPT_SETTLE)
             c["sent_latr"] = bool(key.opt & OPT_SENT_LATR)
             # the K1 that takes a deferred reduce reads tagged pairs
             c["sent_final"] = bool(key.opt & OPT_SENT_FINAL) and key.reduce

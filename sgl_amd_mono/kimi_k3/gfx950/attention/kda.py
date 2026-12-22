@@ -53,6 +53,7 @@ from sgl_amd_mono.common.ops import (
     mfma_bf16,
     row_sum,
     rsrc,
+    wait_vmem,
     uniform,
 )
 from sgl_amd_mono.common.plan import (
@@ -361,11 +362,40 @@ def gemv_put(c, rg0, accs):
 
 
 @flyc.jit
+def load_x_direct(c):
+    """``load_x`` with the rows sent from memory straight into LDS: no registers, so a CTA whose
+    registers are full of weights still has every load out at once."""
+    s, tid, wave = c["S"], c["tid"], c["wave"]
+    if tid < NA:
+        c["poll"]([(c["xrdy"], tid, 1)])
+    gpu.barrier()
+    unit, row = HIDDEN // 8, (HIDDEN + LDS_PAD) // 8  # 16 B units of a row, and of its padded LDS row
+    n = s * row
+    r_x = rsrc(c["xbuf"])
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        # the padding units are loaded too (a clamped copy), and the last wave's idle lanes land in
+        # ``gacc``, which nothing has written yet
+        first = wave * 64 + THREADS * i
+        if first < n:
+            e = fx.min(tid + THREADS * i, n - 1)
+            t, u = e // row, fx.min(e % row, unit - 1)
+            rocdl.raw_ptr_buffer_load_lds(
+                r_x, (c["xl"] + first * 4).llvm_ptr, 16, (t * unit + u) * 16, fx.Int32(0), 0, CM_DEV
+            )
+    wait_vmem()
+    gpu.barrier()
+
+
+@flyc.jit
 def gemv_one(c, rg, ops):
     """Rows 16 rg .. of in_proj, a CTA that holds a KDA task: -> PROJ, from
     the row group's weight operands ``ops`` (``gemv_loads``, issued earlier)."""
     on, tls, tid = c["on"], c["tls"], c["tid"]
-    load_x(c)
+    if const_expr(c.get("x_direct", False)):
+        # through registers the rows came in 14 round trips: this CTA's are full of weights
+        load_x_direct(c)
+    else:
+        load_x(c)
     stamp(on, tls, tid, 4)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(PER_WAVE):
