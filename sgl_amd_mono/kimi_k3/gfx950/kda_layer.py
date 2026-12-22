@@ -15,6 +15,9 @@ still run, by the CTAs that have none:
                      early work as there
 
 From o_proj's all-reduce on, every CTA runs what it runs in K2 at ``K2_OPT``.
+
+Every wave's hand-off stores are issued before a wave of its CTA polls (``order``, barriers the
+two launches do not have): a polling wave can keep the others of its CTA from issuing.
 """
 
 import flydsl.compiler as flyc
@@ -295,6 +298,7 @@ def build(key: KdaLayerBuild):
             "ring": True, "init_committed": False, "wfmt": k1.wfmt,
             "state_bf16": k1.state_bf16, "split_fab": k1.split_fab,
             "gate_local": False, "put": mb.put, "poll": mb.poll, "put_core": put_core,
+            "order": True,
             "red": lds.red.ptr, "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "gacc": gl.gacc.ptr, "fa": kl.pin.ptr, "nrm": kl.nrm.ptr, "gl": kl.gl.ptr,
             "qkl": kl.qkl.ptr, "decay": kl.decay.ptr, "vloc": kl.vloc.ptr,
@@ -459,8 +463,10 @@ def build(key: KdaLayerBuild):
             if bid < NA:
                 stamp(on, tls, tid, 27)
                 sld2 = slice_loads_split(c, bid)
-                k2a.stage_reduce_half(c, bid)
+                # the reduce is microseconds away: the block sources' partials go out first
                 stage_slice_blocks(c, bid, sld2)
+                gpu.barrier()
+                k2a.stage_reduce_half(c, bid)
                 gpu.barrier()
                 stamp(on, tls, tid, 1)
                 stage_slice_prefix(c, bid, sld2)
@@ -470,13 +476,14 @@ def build(key: KdaLayerBuild):
                 stamp(on, tls, tid, 8)
                 stage_mix(c, bid, sld2)
                 k2a.rearm_ar(c, bid)
+                gpu.barrier()
                 stamp(on, tls, tid, 9)
                 stamp(on, tls, tid, 13)
                 if bid < s:
                     route(c, bid)
                 stamp(on, tls, tid, 10)
                 if (bid >= k2.H0) & (bid < k2.H0 + s):
-                    k2b.stage_h(c, bid - k2.H0)
+                    k2b.stage_h_ordered(c, bid - k2.H0)
             if bid >= NA:
                 stamp(on, tls, tid, 2)
             if const_expr(not table_first):

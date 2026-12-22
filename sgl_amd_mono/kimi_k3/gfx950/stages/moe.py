@@ -1822,6 +1822,26 @@ def stage_h(c, t):
 
 
 @flyc.jit
+def stage_h_ordered(c, t):
+    """``stage_h`` with every wave's SGU pairs in before one of them puts H."""
+    tid = c["tid"]
+    n = SI // 2
+    i = fx.min(tid, n - 1)
+    got = c["poll"](
+        [
+            (c["sgu"], (t * 2 * SI) // 2 + i, 1),
+            (c["sgu"], (t * 2 * SI + SI) // 2 + i, 1),
+        ]
+    )
+    gpu.barrier()
+    if tid < n:
+        g0, g1 = bf_lo(got[0][0]), bf_hi(got[0][0])
+        u0, u1 = bf_lo(got[1][0]), bf_hi(got[1][0])
+        c["put_bf"](c["h"], t * SI + 2 * tid, [situ_vllm(g0, u0), situ_vllm(g1, u1)])
+    gpu.barrier()
+
+
+@flyc.jit
 def load_h(c):
     """H -> LDS rows (for the shared down GEMV), once a CTA."""
     s, tid = c["S"], c["tid"]
