@@ -84,6 +84,7 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
     x_direct: bool = False  # the KDA tasks' CTAs take x from memory straight into LDS
     # >= 0: no in_proj on the seam's CTAs, whose weights came only after it (``kda_run.KdaRunBuild.ahead``)
     ahead: int = -1
+    mlp_seam_only: bool = False  # the seam K2's options name before K2 alone; K1's stays the 56 columns, its bits too
     drain: bool = False  # a timeline build that waits for in_proj's weights before x: ``kda.weights_out``
 
 
@@ -293,6 +294,7 @@ def frame(key: KdaLayerBuild, defer=False, seam=None):
     stages' contexts. ``defer``: K1's seam may take the previous layer's FINAL partials."""
     k1, kk = key.k1, key.k2
     s, L, seam = k1.tokens, k1.qlen, seam or k2.seam_of(kk.opt)
+    front = k2.seam_of(0) if key.mlp_seam_only else seam  # K1's
     ns1, ns2 = k1.nblocks + 1, kk.nblocks + 1
     lay1, lay2 = scratch_layout(), k2.scratch_layout(kk)
     play, half = k2.peer_layout(s), k2.peer_bytes(s) // 2
@@ -384,7 +386,7 @@ def frame(key: KdaLayerBuild, defer=False, seam=None):
             "ring": True, "init_committed": False, "wfmt": k1.wfmt,
             "state_bf16": k1.state_bf16, "split_fab": k1.split_fab,
             "gate_local": False, "put": mb.put, "poll": mb.poll, "put_core": put_core,
-            "order": True, "x_direct": key.x_direct, "x_flags": seam.flags,
+            "order": True, "x_direct": key.x_direct, "x_flags": front.flags,
             "drain": key.drain,
             "red": lds.red.ptr, "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "gacc": gl.gacc.ptr, "fa": kl.pin.ptr, "nrm": kl.nrm.ptr, "gl": kl.gl.ptr,
@@ -452,7 +454,7 @@ def frame(key: KdaLayerBuild, defer=False, seam=None):
     return SimpleNamespace(
         s=s, lay1=lay1, lay2=lay2, half=half, timeline=timeline,
         Smem=Smem, RouteLds=RouteLds, StageLds=StageLds,
-        k1_context=k1_context, k2_context=k2_context, seam=seam,
+        k1_context=k1_context, k2_context=k2_context, seam=seam, front=front,
         route=stage_route8 if kk.opt & k2.OPT_ROUTE8 else k2b.stage_route,
         table_first=bool(kk.opt & k2.OPT_TABLE_FIRST),
     )  # fmt: skip
@@ -473,7 +475,7 @@ def build(key: KdaLayerBuild):
     lay1 = f.lay1
     Smem, RouteLds, StageLds = f.Smem, f.RouteLds, f.StageLds
     k1_context, k2_context = f.k1_context, f.k2_context
-    ctas, attention = f.seam.ctas, f.seam.attention
+    ctas, attention = f.front.ctas, f.front.attention
     keyed = key_tuple(key, SOURCES)
     name = (
         f"k3_mono_kda_layer_s{s}_nb{k1.nblocks}_x{int(kk.reset)}_t{int(timeline)}"
@@ -484,6 +486,7 @@ def build(key: KdaLayerBuild):
         + ("_xd" if key.x_direct else "")
         + (f"_a{key.ahead}" if key.ahead >= 0 else "")
         + ("_drain" if key.drain else "")
+        + ("_mlpseam" if key.mlp_seam_only else "")
     )
     def body(
         epoch: Int64, prefix_in: Int64, blocks: Int64, scratch: Int64, peers: Int64,
