@@ -93,6 +93,9 @@ MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
 # SGLANG_AMD_MONO_K3_INDEX_SPLIT=1: at DCP1, the 8-row verify step's index scores and top-2048
 # as one launch split over the 8 GPUs (gfx950/attention/index_split.py). Off until measured.
 INDEX_SPLIT = os.environ.get("SGLANG_AMD_MONO_K3_INDEX_SPLIT", "0") == "1"
+# SGLANG_AMD_MONO_K3_SPARSE_CORE=1: at DCP1, the 8-row verify step's sparse attention, V absorb and
+# output gate as one launch (gfx950/attention/sparse_core.py). Off until it is served.
+SPARSE_CORE = os.environ.get("SGLANG_AMD_MONO_K3_SPARSE_CORE", "0") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
 # SGLANG_AMD_MONO_K3_TILED=0/1, default on at DCP1 only: the narrow launches read their bf16
@@ -821,6 +824,8 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     built = _Built(model, runner, layers, batches)
     if INDEX_SPLIT:
         built.index_split = _build_index_split(layers, runner, p.tp_group.cpu_group)
+    if SPARSE_CORE:
+        built.sparse_core = _build_sparse_core(layers, runner, p.tp_group.cpu_group)
     return built
 
 
@@ -836,6 +841,18 @@ def _build_index_split(by_width: dict, runner, group):
         logger.warning("monokernel: no split index select: %s", why)
         return None
     return host.IndexSplit(runner, MAX_ROWS, host.table_width(layers), group)
+
+
+def _build_sparse_core(by_width: dict, runner, group):
+    """The one-launch sparse attention of the MAX_ROWS-row step, or None, logged."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_core_host as host
+
+    packed = by_width.get(MAX_ROWS, {})
+    why = host.refusal([p.module for p in packed.values() if p.mla is not None])
+    if why is not None:
+        logger.warning("monokernel: no one-launch sparse attention: %s", why)
+        return None
+    return host.SparseCore(runner, group)
 
 
 def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
@@ -985,6 +1002,10 @@ NUMERICS = Numerics(
         # for bit; keys tied at the 2048th place are taken by position, where SGLang's
         # selector takes them in arrival order.
         "index_split.topk_exact.max_abs": 0.0,
+        # The one-launch sparse attention, V absorb and gate, against SGLang's four launches on
+        # the same slots. The formats and the places it rounds are theirs, the sums run in
+        # another order: 98.0% to 99.97% of the values bit-equal, rel at most 5.1e-4 on 8x MI355X.
+        "sparse_core.core.rel": 0.001,
         # The seam: slice, gate, mix, then the FFN input norm. Also exact.
         "k2.x.cosine": 1.0 - 1e-7,
         # The same two on a Quark FP8 o_proj (check_k2 --o-proj fp8*). Not exact:
@@ -1509,6 +1530,7 @@ class _Built:
     """One rank's monokernels: the runner, each layer's weights, and the forward."""
 
     index_split = None  # index_split_host.IndexSplit, under INDEX_SPLIT
+    sparse_core = None  # sparse_core_host.SparseCore, under SPARSE_CORE
 
     def __init__(self, model, runner, by_width: dict, k1_by_width: dict) -> None:
         self.model = model
@@ -1743,12 +1765,17 @@ class _Built:
         }  # fmt: skip
         if self.index_split is not None and rows == self.index_split.rows:
             attn.indexer.__dict__["_mono_topk"] = self.index_split.topk_of(packed.i)
+        if self.sparse_core is not None and rows == MAX_ROWS:
+            attn.attn_mqa.__dict__["_mono_sparse"] = self.sparse_core.attention_of(
+                packed.i, attn, out["gate"]
+            )
         try:
             return self._pre_o_proj(layer, x, forward_batch, zero_allocator)
         finally:
             attn.__dict__.pop("_mono_pre", None)
             attn.indexer.__dict__.pop("_mono_pre", None)
             attn.indexer.__dict__.pop("_mono_topk", None)
+            attn.attn_mqa.__dict__.pop("_mono_sparse", None)
 
     def _pre_o_proj(self, layer, x, forward_batch, zero_allocator):
         """``KimiK3DecoderLayer._run_self_attn`` stopped before o_proj: the
