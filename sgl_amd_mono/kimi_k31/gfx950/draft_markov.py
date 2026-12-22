@@ -232,8 +232,9 @@ def _quads(c):
 
 
 @flyc.jit
-def _pick_quad(c, step, e, base):
-    """Item ``e``: four logits, kept, and the best of the four tokens -> LDS."""
+def _pick_quad(c, step, e, live, base):
+    """Item ``e``: four logits, kept, and the best of the four tokens -> LDS, by its own thread
+    alone: one request has 20 items, and 512 threads storing them again took 1 us a step."""
     bid = c["bid"]
     row, j = e // QUADS, e % QUADS
     group = j // 4
@@ -253,10 +254,12 @@ def _pick_quad(c, step, e, base):
     for i in range_constexpr(4):
         noisy = v[i] / per + _gumbel(words[i])
         bv, bi = _better(hot.select(noisy, v[i]), first + i, bv, bi)
-    # threads past the end do the last item again: the same values
-    pair = fx.Vector.from_elements([bf16_pair(v[0], v[1]), bf16_pair(v[2], v[3])], fx.Float32)
-    bo.buffer_store(pair, rsrc(c["logits"]), _word(c, row, step, j))
-    fx.ptr_store(fx.Vector.from_elements([bv.bitcast(fx.Int32), bi], fx.Int32), c["best"] + e * 2)
+    if live:
+        pair = fx.Vector.from_elements([bf16_pair(v[0], v[1]), bf16_pair(v[2], v[3])], fx.Float32)
+        bo.buffer_store(pair, rsrc(c["logits"]), _word(c, row, step, j))
+        fx.ptr_store(
+            fx.Vector.from_elements([bv.bitcast(fx.Int32), bi], fx.Int32), c["best"] + e * 2
+        )
 
 
 @flyc.jit
@@ -265,7 +268,7 @@ def _pick(c, step, base):
     s, tid, bid = c["S"], c["tid"], c["bid"]
     es = _quads(c)
     for i in range_constexpr(len(es)):
-        _pick_quad(c, step, es[i], base[i])
+        _pick_quad(c, step, es[i], tid + THREADS * i < QUADS * s, base[i])
     gpu.barrier()
     stamp(c["on"], c["tls"], tid, c["mark"] + 1)
     if tid < s:
