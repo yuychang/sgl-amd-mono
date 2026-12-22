@@ -67,7 +67,8 @@ OPT_POLL_FENCE = 1 << 24
 # seam's scalars to the eight ranks saw its polls return only once its own pushes were acknowledged: another wave polls.
 # And a region's address is looked up once for a stage's eight loads, not between them
 OPT_POLL_APART = 1 << 25
-# OPT_IP_REG's x straight from memory into LDS where it took two rounds of register loads (17 .. 32 rows)
+# OPT_IP_REG's x straight from memory into LDS where it took two rounds of register loads (17 .. 24 rows: 1.0 us faster at
+# 24, 0.2 .. 0.4 slower at 32)
 OPT_X_DIRECT = 1 << 26
 # norm weights read before they are needed: a seam's with its row, not after the exchange, where every wave waited for
 # the read and the pushing wave for its pushes' acknowledgements too (kda_layer and dsa_post); the MoE tail's latent norm

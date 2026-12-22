@@ -457,7 +457,7 @@ def kda_layer(
     # its weights take the registers: no head's loads are held across in_proj then
     ip_regs = in_proj_tiled(m, L, gi, ip_fmt, opt)
     # 16 rows take one round of register loads already
-    x_direct = ip_regs and bool(opt & OPT_X_DIRECT) and 16 < m <= ip_reg.ONE_SHOT
+    x_direct = ip_regs and bool(opt & OPT_X_DIRECT) and 16 < m <= 24
     kda_base = max(m, n_u, BLOCKS - n_i)
     kda_ahead = bool(
         opt & OPT_KDA_AHEAD
