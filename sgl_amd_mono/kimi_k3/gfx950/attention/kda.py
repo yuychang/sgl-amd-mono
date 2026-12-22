@@ -128,8 +128,8 @@ W_BF16, W_FP8, W_FP8_SHUFFLED = wfmt.BF16, wfmt.FP8, wfmt.FP8_SHUFFLED
 W_BF16_TILED = wfmt.BF16_TILED
 # timeline points: start, slice, gate, mix, x in LDS and both groups' weights
 # issued, the second group's MFMAs, PROJ out, k.stage, k.front's inputs,
-# k.front, k.recur, k.norm
-TL_POINTS = 12
+# k.front, k.recur, k.norm; 12 in_proj's first weights issued, 13 in registers (``drain`` only), 14 x in LDS
+TL_POINTS = 15
 
 assert 0 < MAX_ONE and NA == 8 * GSL
 
@@ -387,15 +387,30 @@ def load_x_direct(c):
 
 
 @flyc.jit
+def weights_out(c):
+    """A timeline build's points between in_proj's weights and x. A wave's loads return in issue order, so the
+    poll on x also waits for the weights: only a ``drain`` build, which waits for them first, tells the two apart."""
+    on, tls, tid, drain = c["on"], c["tls"], c["tid"], c.get("drain", False)
+    if const_expr(on):
+        rocdl.sched_barrier(0)
+        stamp(on, tls, tid, 12)
+        if const_expr(drain):
+            wait_vmem()
+            stamp(on, tls, tid, 13)
+
+
+@flyc.jit
 def gemv_one(c, rg, ops):
     """Rows 16 rg .. of in_proj, a CTA that holds a KDA task: -> PROJ, from
     the row group's weight operands ``ops`` (``gemv_loads``, issued earlier)."""
     on, tls, tid = c["on"], c["tls"], c["tid"]
+    weights_out(c)
     if const_expr(c.get("x_direct", False)):
         # through registers the rows came in 14 round trips: this CTA's are full of weights
         load_x_direct(c)
     else:
         load_x(c)
+    stamp(on, tls, tid, 14)
     stamp(on, tls, tid, 4)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(PER_WAVE):
@@ -416,7 +431,9 @@ def gemv_two(c, rg0):
     weight."""
     on, tls, tid = c["on"], c["tls"], c["tid"]
     ops0 = gemv_loads(c, rg0, range(PER_WAVE))
+    weights_out(c)
     load_x(c)
+    stamp(on, tls, tid, 14)
     ops1 = []
     acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(PER_WAVE):
@@ -442,7 +459,9 @@ def gemv_ahead(c, rg0, ahead):
     on, tls, tid = c["on"], c["tls"], c["tid"]
     ops0 = gemv_loads(c, rg0, range(PER_WAVE))
     ops1 = gemv_loads(c, rg0 + 1, range(ahead))
+    weights_out(c)
     load_x_direct(c)
+    stamp(on, tls, tid, 14)
     acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(PER_WAVE):
         if const_expr(ahead + i < PER_WAVE):

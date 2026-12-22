@@ -84,6 +84,7 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
     x_direct: bool = False  # the KDA tasks' CTAs take x from memory straight into LDS
     # >= 0: no in_proj on the seam's CTAs, whose weights came only after it (``kda_run.KdaRunBuild.ahead``)
     ahead: int = -1
+    drain: bool = False  # a timeline build that waits for in_proj's weights before x: ``kda.weights_out``
 
 
 def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
@@ -384,6 +385,7 @@ def frame(key: KdaLayerBuild, defer=False, seam=None):
             "state_bf16": k1.state_bf16, "split_fab": k1.split_fab,
             "gate_local": False, "put": mb.put, "poll": mb.poll, "put_core": put_core,
             "order": True, "x_direct": key.x_direct, "x_flags": seam.flags,
+            "drain": key.drain,
             "red": lds.red.ptr, "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "gacc": gl.gacc.ptr, "fa": kl.pin.ptr, "nrm": kl.nrm.ptr, "gl": kl.gl.ptr,
             "qkl": kl.qkl.ptr, "decay": kl.decay.ptr, "vloc": kl.vloc.ptr,
@@ -464,6 +466,7 @@ def build(key: KdaLayerBuild):
     if key in _BUILDS:
         return _BUILDS[key]
     assert supported(key.k1, key.k2), key
+    assert not key.drain or key.k2.timeline, "drain is a stamped build's"
     k1, kk = key.k1, key.k2
     f = frame(key)
     s, timeline = f.s, f.timeline
@@ -480,6 +483,7 @@ def build(key: KdaLayerBuild):
         + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
         + ("_xd" if key.x_direct else "")
         + (f"_a{key.ahead}" if key.ahead >= 0 else "")
+        + ("_drain" if key.drain else "")
     )
     def body(
         epoch: Int64, prefix_in: Int64, blocks: Int64, scratch: Int64, peers: Int64,
