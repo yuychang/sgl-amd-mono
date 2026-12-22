@@ -109,6 +109,9 @@ def tiled_enabled() -> bool:
 
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
+# SGLANG_AMD_MONO_K3_KDA_LAYER=1 runs a KDA layer's K1 and K2 as one launch
+# (gfx950/kda_layer.py), the same bits. Off until it is measured.
+KDA_LAYER = os.environ.get("SGLANG_AMD_MONO_K3_KDA_LAYER", "0") == "1"
 DCP_SIZES = (1, 8)
 
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``:
@@ -774,6 +777,7 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host
     from sgl_amd_mono.kimi_k3.gfx950.runner import K3MonoRunner
 
     backbone = _backbone(model)
@@ -786,6 +790,8 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     for rows in narrow_widths:
         for i in _covered_layers(hf_config):
             packed = _weights(backbone.layers[i], i, rows, runner)
+            if KDA_LAYER:
+                packed.fused = kda_layer_host.key_of(packed.k1, packed.key)
             layers.setdefault(rows, {})[i] = packed
         # FlyDSL compiles a launcher on its first call, and the first real call
         # is inside a CUDA graph capture, where compiling aborts the process.
@@ -924,6 +930,18 @@ def _warmup(runner, packed_layers: dict, rows: int) -> None:
         _k2_launch(
             runner, packed, core, runner.prefix[:rows], bank(packed.key.nblocks), out
         )
+    if any(p.fused is not None for p in packed_layers.values()):
+        # The served order on a fresh epoch: the sentinel regions alternate by layer
+        from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host
+
+        runner.step_begin()
+        stream = torch.zeros_like(out)
+        for packed in packed_layers.values():
+            blocks = bank(packed.key.nblocks)
+            if packed.fused is not None:
+                kda_layer_host.warmup(runner, packed, stream, blocks, out)
+            else:
+                _k2_launch(runner, packed, core, runner.prefix[:rows], blocks, out)
     torch.cuda.synchronize()
 
 
@@ -1155,6 +1173,7 @@ class _Layer(msgspec.Struct):
     # o_proj's storage and its FP8 scale (None for bf16): _o_proj_operands
     w_o: Any = None
     w_os: Any = None
+    fused: Any = None  # the merged K1 + K2 build (gfx950/kda_layer.py), under KDA_LAYER
 
 
 def _k2_blocks(layer) -> int:
@@ -1595,11 +1614,27 @@ class _Built:
                     out = fold(out, forward_batch)
             return out
         bank = self.backbone.attn_bank.current
+        if packed.fused is not None and self._takes_fused(packed, hidden, bank):
+            from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host
+
+            self._k1_engaged.append(i)
+            out = kda_layer_host.launch(
+                self.runner, packed, hidden, bank, self._k1_state
+            )
+            return set_written(out, forward_batch)
         core = self._core(layer, packed, hidden, bank, forward_batch, zero_allocator)
         out = _launch(self.runner, packed, bank, core, forward_batch)
         # The launch folded the residual in, so the stream is written rather
         # than finished through ffn_boundary.
         return set_written(out, forward_batch)
+
+    def _takes_fused(self, packed, hidden, bank) -> bool:
+        """The merged launch takes what K1 takes; the check mode scores K1's own output."""
+        from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+
+        return not self._check and k1_mod.covered(
+            packed.k1, hidden, bank, self._k1_state
+        )
 
     def _core(self, layer, packed, hidden, bank, forward_batch, zero_allocator):
         """This layer's TP-local attention output, which the layer launch takes.

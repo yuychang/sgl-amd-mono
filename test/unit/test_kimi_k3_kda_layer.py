@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """The merged KDA layer launch (``kimi_k3/gfx950/kda_layer.py``) on CPU: its o_proj
-placement, its CORE hand-off, its scratch and which builds it takes."""
+placement, its CORE hand-off, its scratch, which builds it takes and which layers the
+forward gives it."""
 
 import dataclasses
+import sys
+from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -99,3 +102,42 @@ def test_it_refuses_a_build_it_does_not_reproduce(k1_change, k2_change):
     k1, kk = _keys()
     k1 = dataclasses.replace(k1, **k1_change)
     assert not kl.supported(k1, msgspec.structs.replace(kk, **k2_change))
+
+
+@pytest.mark.parametrize(
+    "fused, check, covered, taken",
+    [
+        (True, False, True, True),
+        (False, False, True, False),  # a layer with no merged build
+        (True, True, True, False),  # the check mode scores K1's own output
+        (True, False, False, False),  # K1 declines the step
+    ],
+)
+def test_the_forward_gives_a_layer_to_one_path(
+    monkeypatch, fused, check, covered, taken
+):
+    from sgl_amd_mono.kimi_k3 import spec as k3
+    from sgl_amd_mono.kimi_k3.gfx950 import k1, kda_layer_host
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.layer_boundary.residual.batch",
+        SimpleNamespace(fold=None, set_written=lambda out, batch: (out, "written")),
+    )
+    monkeypatch.setattr(k1, "covered", lambda *a: covered)
+    monkeypatch.setattr(kda_layer_host, "launch", lambda *a: "merged")
+    monkeypatch.setattr(k3, "_launch", lambda *a: "separate")
+    model = k3._Built.__new__(k3._Built)
+    model.backbone = SimpleNamespace(
+        layers=[None, None], attn_bank=SimpleNamespace(current=None)
+    )
+    model.runner, model._check = None, check
+    model._plan = SimpleNamespace(key=SimpleNamespace(rows=8))
+    model._k1_state, model._k1_engaged = {}, []
+    model._core = lambda *a: "core"
+    packed = SimpleNamespace(k1=object(), mla=None, fused=object() if fused else None)
+    model._by_width = {8: {1: packed}}
+    out = model._layer(1, "stream", None, None)
+    assert out == ("merged" if taken else "separate", "written")
+    # finish() hands the conv window back for these layers; _core adds its own
+    assert model._k1_engaged == ([1] if taken else [])
