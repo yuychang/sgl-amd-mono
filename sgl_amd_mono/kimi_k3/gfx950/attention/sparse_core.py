@@ -171,14 +171,14 @@ def stage_gather(c):
     scales = _gload4(base + fx.Int64(LAT))
     rope = _gload4(base + fx.Int64(LAT + 16) + fx.Int64(l8 * 16))
 
+    # threads past the end store the last 16 bytes again. Under an ``if`` the compiler moves
+    # the load to the store, behind the KV rows' loads, which return first
     for i in range_constexpr(2):
-        if tid + THREADS * i < HEADS * LAT // 8:
-            e = qe[i]
-            fx.ptr_store(qv[i], c["q"] + (e // (LAT // 8) * QS + e % (LAT // 8) * 4))
-    if tid < HEADS * ROPE // 8:
-        fx.ptr_store(
-            rv, c["q"] + (re // (ROPE // 8) * QS + LAT // 2 + re % (ROPE // 8) * 4)
-        )
+        e = qe[i]
+        fx.ptr_store(qv[i], c["q"] + (e // (LAT // 8) * QS + e % (LAT // 8) * 4))
+    fx.ptr_store(
+        rv, c["q"] + (re // (ROPE // 8) * QS + LAT // 2 + re % (ROPE // 8) * 4)
+    )
     if l8 == 0:
         fx.ptr_store(live.select(fx.Int32(1), fx.Int32(0)), c["ok"] + key)
     zero = fx.Int32(0)
