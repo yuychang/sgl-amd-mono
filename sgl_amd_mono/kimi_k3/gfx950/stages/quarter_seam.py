@@ -107,14 +107,23 @@ def _loads(c, t, q):
         fx.Int64(0xFFFFFFFF), fx.Int64(0)
     )
 
-    def ld(ptr, i):
+    def ld(ptr, i, cm=0):
         return fx.Vector(
-            bo.buffer_load(rsrc(ptr, span), i // 2, vec_width=2, dtype=T.i32)
+            bo.buffer_load(
+                rsrc(ptr, span), i // 2, vec_width=2, dtype=T.i32, cache_modifier=cm
+            )
         )
+
+    dev = c.get("bank_dev", False)  # the bank's last row was written in this launch, by another seam's CTA
 
     got = {
         "bank": [
-            ld(a["blocks"], t * a["blk_sm"] + s * a["blk_sr"] + col) for s in range(nb)
+            ld(
+                a["blocks"],
+                t * a["blk_sm"] + s * a["blk_sr"] + col,
+                CM_DEV if dev and s == nb - 1 else 0,
+            )
+            for s in range(nb)
         ],
         "w": ld(a["ares_nw"], col),
         "q": ld(a["ares_qk"], col),

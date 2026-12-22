@@ -168,6 +168,7 @@ def stage_slice(c, task, ld=None):
                     bf4_words(pre),
                     rsrc(a["blocks"]),
                     (t * a["blk_sm"] + c["write_idx"] * a["blk_sr"] + col) // 2,
+                    cache_modifier=CM_DEV if c.get("bank_dev", False) else 0,
                 )
         v = [
             live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))

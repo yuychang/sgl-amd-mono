@@ -85,6 +85,9 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
     # >= 0: no in_proj on the seam's CTAs, whose weights came only after it (``kda_run.KdaRunBuild.ahead``)
     ahead: int = -1
     twin: bool = False  # timing checks: the same launch with a block that never runs, so another register allocation and layout
+    # diagnostic only, never served: two seam types in a bank-writing layer, 1 as the plain store and load left it, 2 with
+    # the row stored and loaded device-coherent
+    bank_diag: int = 0
     mlp_seam_only: bool = False  # the seam K2's options name before K2 alone; K1's stays the 56 columns, its bits too
     drain: bool = False  # a timeline build that waits for in_proj's weights before x: ``kda.weights_out``
 
@@ -387,7 +390,7 @@ def frame(key: KdaLayerBuild, defer=False, seam=None):
             "ring": True, "init_committed": False, "wfmt": k1.wfmt,
             "state_bf16": k1.state_bf16, "split_fab": k1.split_fab,
             "gate_local": False, "put": mb.put, "poll": mb.poll, "put_core": put_core,
-            "order": True, "x_direct": key.x_direct, "x_flags": front.flags,
+            "order": True, "x_direct": key.x_direct, "x_flags": front.flags, "bank_dev": key.bank_diag == 2,
             "drain": key.drain,
             "red": lds.red.ptr, "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "gacc": gl.gacc.ptr, "fa": kl.pin.ptr, "nrm": kl.nrm.ptr, "gl": kl.gl.ptr,
@@ -438,7 +441,7 @@ def frame(key: KdaLayerBuild, defer=False, seam=None):
             "sent_latr": True, "sent_final": True,
             "xt": sreg(scratch, k2.tag_offset(), "xt"),
             "core": sreg(scratch, lay1["core"][0], "core"), "settle": bool(kk.opt & k2.OPT_SETTLE),
-            "ar_rows": bool(kk.opt & k2.OPT_AR_ROWS),
+            "ar_rows": bool(kk.opt & k2.OPT_AR_ROWS), "bank_dev": key.bank_diag == 2,
         }  # fmt: skip
         lpar = fx.Int64(layer % 2) * k2.sent_half_bytes()
         for region, (roff, _) in k2.sent_layout().items():
@@ -472,7 +475,7 @@ def build(key: KdaLayerBuild):
     assert not key.drain or key.k2.timeline, "drain is a stamped build's"
     # a bank-writing layer's K1 seam stores the row its own thread reads back at the MLP seam; the two seams divide
     # the row over CTAs differently, and across XCDs the plain store and load are not coherent
-    assert not key.mlp_seam_only or key.k1.write_idx < 0, "one seam type in a bank-writing layer"
+    assert not key.mlp_seam_only or key.k1.write_idx < 0 or key.bank_diag, "one seam type in a bank-writing layer"
     k1, kk = key.k1, key.k2
     f = frame(key)
     s, timeline = f.s, f.timeline
@@ -492,6 +495,7 @@ def build(key: KdaLayerBuild):
         + ("_drain" if key.drain else "")
         + ("_mlpseam" if key.mlp_seam_only else "")
         + ("_twin" if key.twin else "")
+        + (f"_bank{key.bank_diag}" if key.bank_diag else "")
     )
     def body(
         epoch: Int64, prefix_in: Int64, blocks: Int64, scratch: Int64, peers: Int64,
