@@ -55,16 +55,21 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
 )
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
+    OPT_HEAD_AHEAD,
     OPT_HEAD_SPLIT2,
     OPT_HEAD_SPLIT4,
     OPT_HEADS_EARLY,
     OPT_IP_REG,
+    OPT_POLL_APART,
     OPT_POLL_FENCE,
     OPT_KDA_AHEAD,
+    OPT_NORM_AHEAD,
     OPT_PAD_SKIP,
     OPT_ROUTER_TILES,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
+    OPT_TAIL_WRAP,
+    OPT_X_DIRECT,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
 )
@@ -187,7 +192,7 @@ def in_proj_tiled(m, L, inp, ip_fmt, opt):
     return bool(
         opt & OPT_IP_REG
         and ip_fmt == wfmt.BF16
-        and m <= min(ip_reg.MAX_ROWS, inp.bm)
+        and m <= min(ip_reg.USE_ROWS, inp.bm)
         and inp.bn == 128
         and (m // L) * k1.NH <= BLOCKS
     )
@@ -441,7 +446,7 @@ def kda_layer(
     n_g = mf.route_groups(m)
     tail_grp = bool(tmode)
     assert router or tail_grp == mf.groups_apply(
-        opt & mf.groups_bit(m), m, sort, n_f, n_s
+        opt & mf.groups_bit(m), m, sort, n_f, n_s, bool(opt & OPT_TAIL_WRAP)
     )
     sd_place = bool(sd_base)
     if tail_grp:
@@ -453,6 +458,8 @@ def kda_layer(
     n_k = (m // L) * k1.NH
     # its weights take the registers: no head's loads are held across in_proj then
     ip_regs = in_proj_tiled(m, L, gi, ip_fmt, opt)
+    # 16 rows take one round of register loads already
+    x_direct = ip_regs and bool(opt & OPT_X_DIRECT) and 16 < m <= 24
     kda_base = max(m, n_u, BLOCKS - n_i)
     kda_ahead = bool(
         opt & OPT_KDA_AHEAD
@@ -491,6 +498,8 @@ def kda_layer(
         and (k1.NH - n_e) * n_req <= BLOCKS
     )
     n_e = n_e if heads_early else 0
+    # opt: a head part's own reads ahead of its wait for in_proj; beside the tiled in_proj task, whose x leaves the LDS
+    head_ahead = bool(opt & OPT_HEAD_AHEAD) and ip_regs and split > 1
     assert not (heads_early and ip_regs), (m, L)  # one of them reads the tiled copy
     ne_tiles = 2 + 4 * n_e  # early column tiles: f_a, beta, then (head, part)
     ne_tasks = ne_tiles * 2 * gi.ks
@@ -510,11 +519,14 @@ def kda_layer(
         | (OPT_HEADS_EARLY if heads_early else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
         | (mf.groups_bit(m) if tail_grp else 0)
+        | (OPT_TAIL_WRAP if tail_grp and m > mf.GROUP_MAX_ROWS else 0)
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
         | (OPT_IP_REG if ip_regs else 0)
-        | (opt & OPT_POLL_FENCE)
+        | (opt & (OPT_POLL_FENCE | OPT_POLL_APART | OPT_NORM_AHEAD))
+        | (OPT_X_DIRECT if x_direct else 0)
         | {1: 0, 2: OPT_HEAD_SPLIT2, 4: OPT_HEAD_SPLIT4}[split]
+        | (OPT_HEAD_AHEAD if head_ahead else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -536,8 +548,8 @@ def kda_layer(
     gems = (gu, gi, go, gf, gs)
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
-    kwl = kdaw.lds_floats(L)
-    rxw, rww = ip_reg.lds_words(m, gi.bm, kti) if ip_regs else (1, 1)
+    kwl = kdaw.ahead_floats(L, split) if head_ahead else kdaw.lds_floats(L)
+    rxw, rww = ip_reg.lds_words(m, gi.bm, kti, x_direct) if ip_regs else (1, 1)
 
     @fx.struct
     class AbLds:
@@ -601,11 +613,22 @@ def kda_layer(
             kw: KdwLds
             srt: SortLds
 
-    @fx.struct
-    class Small:
-        slot: fx.Array[fx.Int32, 4, 16]
-        rms: fx.Array[fx.Float32, gu.bm, 16]
-        red: fx.Array[fx.Float32, max(red_words(nvb_a), red_words(nvb_m)), 16]
+    if head_ahead:
+
+        @fx.struct
+        class Small:
+            slot: fx.Array[fx.Int32, 4, 16]
+            rms: fx.Array[fx.Float32, gu.bm, 16]
+            red: fx.Array[fx.Float32, max(red_words(nvb_a), red_words(nvb_m)), 16]
+            head: fx.Array[fx.Int32, kdaw.META_WORDS, 16]
+
+    else:
+
+        @fx.struct
+        class Small:
+            slot: fx.Array[fx.Int32, 4, 16]
+            rms: fx.Array[fx.Float32, gu.bm, 16]
+            red: fx.Array[fx.Float32, max(red_words(nvb_a), red_words(nvb_m)), 16]
 
     @fx.struct
     class Tls:
@@ -764,6 +787,8 @@ def kda_layer(
                 ca["tl_seam"], co["tl_seam"] = "as", "ms"
 
             ca["fence"] = co["fence"] = cf["fence"] = bool(opt & OPT_POLL_FENCE)
+            ca["apart"] = co["apart"] = cf["apart"] = bool(opt & OPT_POLL_APART)
+            ca["w_ahead"] = co["w_ahead"] = bool(opt & OPT_NORM_AHEAD)
 
             def sr(a, region):
                 return sreg(a.scratch, soffs[region], region)
@@ -906,6 +931,7 @@ def kda_layer(
             if const_expr(heads_early):
                 # tasks 0 .. ne_tasks - 1: the early column tiles in two row halves; then the other tiles whole
                 bmh = gi.bm // 2
+                wmh, wnh = (2, 4) if bmh % 32 == 0 else (1, 8)
                 for task in range(bid, ne_tasks + 4 * nn_ct * gi.ks, BLOCKS):
                     a3 = ka("w_ip", "ip_buf", "cnt", "scratch")
                     if task < ne_tasks:
@@ -938,8 +964,8 @@ def kda_layer(
                             kti,
                             bmh,
                             gi.bn,
-                            2,
-                            4,
+                            wmh,
+                            wnh,
                             lds.xs.ptr,
                             lds.ws.ptr,
                             None,
@@ -1032,6 +1058,21 @@ def kda_layer(
                             sr(a3, "proj"),
                         )
             else:
+                hw = None
+                if const_expr(head_ahead):
+                    hl, kw_l = small.head.ptr, st.kw.peek().v.ptr
+                    n_part = n_req * k1.NH * split
+                    hp = kdaw.part_of(bid, n_req, split)
+                    if bid < n_part:
+                        ah = ka("kda_tab")
+                        kdaw.part_inputs(L, tid, ah.kda_tab, *hp, split, hl)
+                        if bid < BLOCKS - n_i:
+                            kdaw.part_weights(L, tid, *hp, split, kw_l, hl)
+
+                    def hw():
+                        if bid < n_part:
+                            kdaw.part_weights(L, tid, *hp, split, kw_l, hl, 1)
+
                 f0 = first_task(bid, max(BLOCKS - n_i, 0))
                 for task in range(f0, n_i, BLOCKS):
                     sk = task % gi.ks
@@ -1090,6 +1131,7 @@ def kda_layer(
                                 rl.w.ptr,
                                 cl,
                                 rlin,
+                                x_direct,
                             )
                         else:
                             ip_reg.mma_stream(
@@ -1165,6 +1207,7 @@ def kda_layer(
                         gi.ks,
                         slot,
                         CNT_STRIDE,
+                        hw,
                     )
                     mf._fine(cf, "ip arr")
                     rbi = gi.bm // gi.ks
@@ -1217,7 +1260,7 @@ def kda_layer(
                         )
             elif const_expr(split > 1):
                 ca["kdo"] = sr(a, "kdo")
-                kdaw.kda_parts(ca, st.kw.peek().v.ptr, split)
+                kdaw.kda_parts(ca, st.kw.peek().v.ptr, split, small.head.ptr if const_expr(head_ahead) else None)
             else:
                 kdaw.kda_heads(ca, st.kw.peek().v.ptr, kda_base, kpt, kpre)
             stamp(timeline, tls, tid, 5)

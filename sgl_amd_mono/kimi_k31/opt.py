@@ -63,6 +63,29 @@ OPT_BANK_ROW = 1 << 23
 # keep the others of its CTA from issuing, and the poll may need what they store (kda_layer, dsa_post and
 # draft_post_mlp)
 OPT_POLL_FENCE = 1 << 24
+# round trips a wait did not need (kda_layer and dsa_post). gfx9's vmcnt counts stores too, so the wave that pushes a
+# seam's scalars to the eight ranks saw its polls return only once its own pushes were acknowledged: another wave polls.
+# And a region's address is looked up once for a stage's eight loads, not between them
+OPT_POLL_APART = 1 << 25
+# OPT_IP_REG's x straight from memory into LDS where it took two rounds of register loads (17 .. 24 rows: 1.0 us faster at
+# 24, 0.2 .. 0.4 slower at 32)
+OPT_X_DIRECT = 1 << 26
+# norm weights read before they are needed: a seam's with its row, not after the exchange, where every wave waited for
+# the read and the pushing wave for its pushes' acknowledgements too (kda_layer and dsa_post); the MoE tail's latent norm
+# before the row's flags, not after its sum (kda_layer)
+OPT_NORM_AHEAD = 1 << 28
+# a split KDA head (OPT_HEAD_SPLIT*) reads ahead of its wait for in_proj: the argument table and its small inputs before
+# the CTA's in_proj task, its f_b and state rows while that task's K slices merge, into the LDS its x has left; then one
+# round of polls where it took four, and no address looked up on the way to the core (kda_layer)
+OPT_HEAD_AHEAD = 1 << 29
+# past 128 rows (22 requests of 6 tokens), where the launches lose the group tail and take tiles of 192 rows for 132:
+# OPT_TAIL_GROUPS up to moe_front.GROUP_WRAP_ROWS rows: one group a four rows and the 224 shared down tasks no longer fit
+# the CTAs in one round there, and the few past it run behind a group's routing (kda_layer and dsa_post)
+OPT_TAIL_WRAP = 1 << 31
+# wide.py's tile configs, same K slices and sums: one row tile for the MoE front in place of two, each weight byte read
+# once (wide.FIT_FRONT_WIDE; kda_layer and dsa_post), and in_proj's row tile cut to 160 rows (wide.FIT_INP)
+OPT_FRONT_FIT = 1 << 32
+OPT_INP_FIT = 1 << 33
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -83,5 +106,16 @@ WIDE_OPT = (
 )
 # measured on the replay bench only: off until a served run has them (a server takes them through the variable)
 OFF_OPT = (
-    OPT_IP_REG | OPT_HEAD_SPLIT2 | OPT_HEAD_SPLIT4 | OPT_BANK_ROW | OPT_POLL_FENCE
+    OPT_IP_REG
+    | OPT_HEAD_SPLIT2
+    | OPT_HEAD_SPLIT4
+    | OPT_BANK_ROW
+    | OPT_POLL_FENCE
+    | OPT_POLL_APART
+    | OPT_X_DIRECT
+    | OPT_NORM_AHEAD
+    | OPT_HEAD_AHEAD
+    | OPT_TAIL_WRAP
+    | OPT_FRONT_FIT
+    | OPT_INP_FIT
 )

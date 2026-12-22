@@ -53,6 +53,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import attnres_row, red_words, scalars
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import _arrive_all, dev_emit
+from sgl_amd_mono.kimi_k31.gfx950.stages.kda_wide import KDA_INTS, KDA_PTRS
 from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit, f32_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
@@ -71,48 +72,6 @@ def fold_up(w_up, w_n, rank):
     its columns (host side, once at load)."""
     rows = w_up[rank * SL : (rank + 1) * SL]
     return (rows.float() * w_n.float()[None, :]).to(rows.dtype).contiguous()
-
-
-# the KDA stage's arguments, an int64 table (``kda_table``): pointers, then strides
-KDA_PTRS = (
-    "w_fb",
-    "conv_w",
-    "conv_st",
-    "a_log",
-    "dt_bias",
-    "on_w",
-    "rstate",
-    "st_idx",
-    "num_acc",
-    "ring_k",
-    "ring_v",
-    "ring_g",
-    "ring_b",
-    "core_out",
-    "conv_win",
-    "win_row",
-    "w_ip_scale",
-    "w_ip_fab",
-    "w_o_scale",
-    "rstate0",
-    "init_slot",
-)
-KDA_INTS = (
-    "cs_seq",
-    "cs_dim",
-    "cs_tok",
-    "rs_seq",
-    "st_stride",
-    "rk_seq",
-    "rv_seq",
-    "rg_seq",
-    "rb_seq",
-    "ring_len",
-    "cw_seq",
-    "cw_tok",
-    "cw_q",
-    "rs0_seq",
-)
 
 
 def kda_table(
@@ -388,10 +347,11 @@ def _push_all(c, bid, m, lat_p, sh_p):
 
 
 def _sum8(c, region, base, stride):
+    own = c[region].value if c.get("apart") else None  # looked up once, not between the loads
     got = [
         fx.Vector(
             bo.buffer_load(
-                rsrc(c[region].value),
+                rsrc(c[region].value if own is None else own),
                 (src * stride + base) // 2,
                 vec_width=4,
                 dtype=T.i32,
@@ -416,6 +376,21 @@ def _lred(c, row, m, shs, wn=None):
     tid = c["tid"]
     rank = c["rank"]
     lane = tid % 64
+
+    def norm_w(q):
+        wr = rsrc(wn)
+        return [
+            fx.Vector(
+                bo.buffer_load(
+                    wr, rank * LSL + 8 * q + 4 * h, vec_width=4, dtype=T.f32
+                )
+            )
+            for h in range(2)
+        ]
+
+    ahead = wn is not None and bool(c.get("w_ahead"))  # OPT_NORM_AHEAD
+    if const_expr(ahead):
+        wv = norm_w(fx.min(tid, LSL // 8 - 1))
     if tid < TP:
         c["poll"]([(c["rsf_own"], tid * m + row, 1)])
     gpu.barrier()
@@ -433,16 +408,8 @@ def _lred(c, row, m, shs, wn=None):
             part = part + x * x
         ss = wave_sum(live.select(part, fx.Float32(0.0)))
         if const_expr(wn is not None):
-            wr = rsrc(wn)
-            wv = [
-                fx.Vector(
-                    bo.buffer_load(
-                        wr, rank * LSL + 8 * q + 4 * h, vec_width=4, dtype=T.f32
-                    )
-                )
-                for h in range(2)
-            ]
-            wl = [wv[e // 4][e % 4] for e in range(8)]
+            w = wv if const_expr(ahead) else norm_w(q)
+            wl = [w[e // 4][e % 4] for e in range(8)]
             words = [
                 bf16_pair(vb[2 * k] * wl[2 * k], vb[2 * k + 1] * wl[2 * k + 1]).bitcast(
                     fx.Int32
@@ -491,8 +458,12 @@ def _rows_wait(c, flags, m0, bm, m, j0, nown):
 def _row_rms(c, m0, bm, m, eps, rmsl):
     """rsqrt(mean square) of the gathered latent rows m0 .. m0 + bm -> LDS."""
     tid = c["tid"]
+    once = bool(c.get("apart"))  # OPT_POLL_APART: the address looked up once
     if tid < fx.min(bm, m - m0):
-        got = c["poll"]([(c["lss_own"], src * m + m0 + tid, 1) for src in range(TP)])
+        own = c["lss_own"] if const_expr(once) else None
+        got = c["poll"](
+            [(own or c["lss_own"], src * m + m0 + tid, 1) for src in range(TP)]
+        )
         tot = got[0][0].bitcast(fx.Float32)
         for src in range_constexpr(1, TP):
             tot = tot + got[src][0].bitcast(fx.Float32)
