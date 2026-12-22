@@ -60,7 +60,8 @@ OPT_HEAD_SPLIT4 = 1 << 22
 # before it does) and SGLang's bank takes that copy: no all-gather after the launch (wide.py only)
 OPT_BANK_ROW = 1 << 23
 # a CTA's hand-off stores are all issued before one of its waves polls again (``stages.coll.issued``): a polling wave can
-# keep the others of its CTA from issuing, and the poll may need what they store (kda_layer and dsa_post)
+# keep the others of its CTA from issuing, and the poll may need what they store (kda_layer, dsa_post and
+# draft_post_mlp)
 OPT_POLL_FENCE = 1 << 24
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
