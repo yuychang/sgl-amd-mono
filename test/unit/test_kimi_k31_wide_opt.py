@@ -98,3 +98,21 @@ def test_wide_hands_each_bucket_its_in_proj(monkeypatch) -> None:
     own = (wfmt.BF16_TILED, wfmt.tile_bf16(weight), None, None, None)
     attn = SimpleNamespace(_sgl_amd_mono_k1_tiled=own)
     assert wide._tiled_in_proj(attn, weight) is own[1]
+
+
+def test_block_write_launch_gathers_its_bank_row(monkeypatch) -> None:
+    """OPT_BANK_ROW: a block-write launch makes the prefix capture, unless DSpark already asks for one there."""
+    w = object.__new__(wide.Wide)
+    pk = SimpleNamespace(i=12, nvb=1, write=True, t1=True)
+
+    def capture(pk, captures, stream="prefix"):
+        return w._variant(pk, captures=captures, capture_stream=stream)["capture"]
+
+    monkeypatch.setenv(
+        name="SGLANG_AMD_MONO_K31_WIDE_OPT", value=str(opt.WIDE_OPT | opt.OPT_BANK_ROW)
+    )
+    assert capture(pk, set()) == "prefix" and capture(pk, {11}) == "prefix"
+    assert capture(pk, {11}, "attn_res") == "attn_res"
+    assert capture(SimpleNamespace(**{**vars(pk), "write": False}), set()) is False
+    monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT")
+    assert capture(pk, set()) is False

@@ -29,6 +29,8 @@ import os
 
 import torch
 
+from sgl_amd_mono.kimi_k31.opt import OPT_BANK_ROW
+
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_spec", "get_parallel"),
@@ -1145,6 +1147,8 @@ class Wide:
 
     def _variant(self, pk, *, captures, capture_stream):
         cap = capture_stream if (pk.i - 1) in captures else False
+        if pk.write and not cap and _layer_opt() & OPT_BANK_ROW:
+            cap = "prefix"
         return dict(
             nvb_a=pk.nvb,
             nvb_m=pk.nvb + int(pk.write),
@@ -2067,11 +2071,17 @@ class Wide:
                 )
                 if n == 0:
                     entry_prefix = None
-                if v["capture"]:
+                if (li - 1) in captures:
                     aux.append(bufs["cap"][:rows].clone())
                 if pk.write:
+                    # the row the launch wrote is the prefix its capture gathered
+                    gathered = (
+                        v["capture"] == "prefix" and _layer_opt() & OPT_BANK_ROW
+                    )
                     res.write(
-                        tensor_model_parallel_all_gather(
+                        bufs["cap"][:rows]
+                        if gathered
+                        else tensor_model_parallel_all_gather(
                             bufs["bank"][:rows, pk.nvb].contiguous(), dim=-1
                         )
                     )
