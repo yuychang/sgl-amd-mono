@@ -118,6 +118,9 @@ WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
 # SGLANG_AMD_MONO_K3_KDA_LAYER=1 runs a KDA layer's K1 and K2 as one launch
 # (gfx950/kda_layer.py), the same bits. Off until it is measured.
 KDA_LAYER = os.environ.get("SGLANG_AMD_MONO_K3_KDA_LAYER", "0") == "1"
+# SGLANG_AMD_MONO_K3_KDA_X_DIRECT=1: that launch's KDA tasks read x from memory straight into
+# LDS (KdaLayerBuild.x_direct), the same bits. Nothing without KDA_LAYER.
+KDA_X_DIRECT = os.environ.get("SGLANG_AMD_MONO_K3_KDA_X_DIRECT", "0") == "1"
 DCP_SIZES = (1, 8)
 
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``:
@@ -797,7 +800,7 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         for i in _covered_layers(hf_config):
             packed = _weights(backbone.layers[i], i, rows, runner)
             if KDA_LAYER:
-                packed.fused = kda_layer_host.key_of(packed.k1, packed.key)
+                packed.fused = kda_layer_host.key_of(packed.k1, packed.key, KDA_X_DIRECT)
             layers.setdefault(rows, {})[i] = packed
         # FlyDSL compiles a launcher on its first call, and the first real call
         # is inside a CUDA graph capture, where compiling aborts the process.
