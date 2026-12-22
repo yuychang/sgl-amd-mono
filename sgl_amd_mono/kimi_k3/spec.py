@@ -90,6 +90,9 @@ K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 # AttnRes, fused_qkv_a, the q / kv norms, q_b, g_proj and the indexer's wk,
 # weights_proj and wq_b, handed to SGLang's MLA forward and indexer.
 MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
+# SGLANG_AMD_MONO_K3_INDEX_SPLIT=1: at DCP1, the 8-row verify step's index scores and top-2048
+# as one launch split over the 8 GPUs (gfx950/attention/index_split.py). Off until measured.
+INDEX_SPLIT = os.environ.get("SGLANG_AMD_MONO_K3_INDEX_SPLIT", "0") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
 # SGLANG_AMD_MONO_K3_TILED=0/1, default on at DCP1 only: the narrow launches read their bf16
@@ -815,7 +818,24 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
             / 2**30,
             p.tp_rank,
         )
-    return _Built(model, runner, layers, batches)
+    built = _Built(model, runner, layers, batches)
+    if INDEX_SPLIT:
+        built.index_split = _build_index_split(layers, runner, p.tp_group.cpu_group)
+    return built
+
+
+def _build_index_split(by_width: dict, runner, group):
+    """The split index select of the MAX_ROWS-row step, or None, logged, where a rank cannot
+    run it. Collective."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import index_split_host as host
+
+    packed = by_width.get(MAX_ROWS, {})
+    layers = [p.module for p in packed.values() if p.mla is not None]
+    why = host.agreed_refusal(layers, MAX_ROWS, group)
+    if why is not None:
+        logger.warning("monokernel: no split index select: %s", why)
+        return None
+    return host.IndexSplit(runner, MAX_ROWS, host.table_width(layers), group)
 
 
 def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
@@ -961,6 +981,10 @@ NUMERICS = Numerics(
         # order as the standard path, so the result is exact. A bound below
         # 1.0 would let a reordered reduce through.
         "k2.prefix.cosine": 1.0 - 1e-7,
+        # The split index select: keys of the top 2048 it lacks. The scores are aiter's bit
+        # for bit; keys tied at the 2048th place are taken by position, where SGLang's
+        # selector takes them in arrival order.
+        "index_split.topk_exact.max_abs": 0.0,
         # The seam: slice, gate, mix, then the FFN input norm. Also exact.
         "k2.x.cosine": 1.0 - 1e-7,
         # The same two on a Quark FP8 o_proj (check_k2 --o-proj fp8*). Not exact:
@@ -1484,6 +1508,8 @@ class _LanguageModelShim:
 class _Built:
     """One rank's monokernels: the runner, each layer's weights, and the forward."""
 
+    index_split = None  # index_split_host.IndexSplit, under INDEX_SPLIT
+
     def __init__(self, model, runner, by_width: dict, k1_by_width: dict) -> None:
         self.model = model
         self.lm = getattr(model, "language_model", model)
@@ -1715,11 +1741,14 @@ class _Built:
         attn.indexer.__dict__["_mono_pre"] = {
             "q": out["idx_q"], "k": out["idx_k"], "w": out["idx_w"],
         }  # fmt: skip
+        if self.index_split is not None and rows == self.index_split.rows:
+            attn.indexer.__dict__["_mono_topk"] = self.index_split.topk_of(packed.i)
         try:
             return self._pre_o_proj(layer, x, forward_batch, zero_allocator)
         finally:
             attn.__dict__.pop("_mono_pre", None)
             attn.indexer.__dict__.pop("_mono_pre", None)
+            attn.indexer.__dict__.pop("_mono_topk", None)
 
     def _pre_o_proj(self, layer, x, forward_batch, zero_allocator):
         """``KimiK3DecoderLayer._run_self_attn`` stopped before o_proj: the
