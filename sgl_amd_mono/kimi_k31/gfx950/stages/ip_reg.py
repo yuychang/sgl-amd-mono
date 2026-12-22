@@ -8,7 +8,7 @@ W   Kimi-K3's tiled copy (``wfmt.tile_bf16``): what a wave-wide 16 B a lane load
     piece. A task's operands are read before its x is there, while the CTA would only wait: the first ``n_lds`` of
     them into LDS, the others into registers. Row-major rows would give each load 16 pieces of 64 B, half the bandwidth.
 x   up to ``ONE_SHOT`` rows: the whole tile into LDS at once when it lands (one load latency, no barrier a K step).
-    More rows do not fit beside the operands: K steps of ``CK`` through two LDS buffers, ``_xd`` steps in flight.
+    More rows do not fit beside the operands: K steps of ``_ck`` through two LDS buffers, ``_xd`` steps in flight.
 """
 
 import flydsl.expr as fx
@@ -23,25 +23,30 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import _shuffle
 KM = 32  # K an MFMA sums
 XR = 7  # 16 B x pieces a thread has in flight (one shot): a row of the K slice is 32 threads x 7
 ONE_SHOT = 32
-MAX_ROWS = 96
-CK = 128  # K a streamed step
-CST = CK // 2 + 4  # i32 words an LDS row of a streamed step takes (as ``x_stride``)
+MAX_ROWS = 128
 
 
 def n_lds(m):
     """Operands of a wave (8 KB a CTA) that wait in LDS, what a CTA's 160 KB leave beside x: the registers do not hold
     all 56 (4 VGPRs each)."""
-    return 4 if m <= ONE_SHOT else 13
+    return 4 if m <= ONE_SHOT else 13 if m <= 96 else 15
+
+
+def _ck(m):
+    """K a streamed step: half of it past 96 rows, whose x and sums leave fewer registers and less LDS."""
+    return 128 if m <= 96 else 64
 
 
 def _xd(m):
     """Streamed steps in flight: one fewer where the sixth 16-row unit's sums take their registers."""
-    return 2 if m > 80 else 3
+    return 4 if m > 96 else 2 if m > 80 else 3
 
 
-def _rows(m):
-    """x rows a streamed step loads: the bucket's, in the 32 a round of threads takes."""
-    return (m + 31) // 32 * 32
+def _stream(m):
+    """(K a step, x rows a round of threads loads of it, x rows in all, i32 words an LDS row takes)."""
+    ck = _ck(m)
+    per = THREADS // (ck // 8)
+    return ck, per, (m + per - 1) // per * per, ck // 2 + 4
 
 
 def x_stride(kt):
@@ -50,7 +55,11 @@ def x_stride(kt):
 
 
 def lds_words(m, bm, kt):
-    x = bm * x_stride(kt) if m <= ONE_SHOT else 2 * _rows(m) * CST
+    if m <= ONE_SHOT:
+        x = bm * x_stride(kt)
+    else:
+        _, _, rows, st = _stream(m)
+        x = 2 * rows * st
     return x, n_lds(m) * WAVES * 256
 
 
@@ -98,12 +107,13 @@ def _operand(tid, i, ops, wl):
 
 def mma_stream(tid, x, ldx, m, bm, bn, k0, kt, ops, xl, wl, cl, lin):
     """``mma`` for one row tile of more than ``ONE_SHOT`` rows: 16-row units wholly past row m are not made."""
-    assert bn == 16 * WAVES and m <= bm and kt % CK == 0
+    ck, per, rows, st = _stream(m)
+    assert bn == 16 * WAVES and m <= bm and kt % ck == 0
     lane, wave = tid % 64, tid // 64
-    units, rows, steps, xd = (m + 15) // 16, _rows(m), kt // CK, _xd(m)
+    units, steps, xd = (m + 15) // 16, kt // ck, _xd(m)
     xr = rsrc(x, m * ldx * 2)  # rows past m read 0
-    row, p = tid // 16, tid % 16
-    src = (row * ldx + k0 + p * 8) // 2  # one address: the thread's rows are 32 apart, the steps 256 B
+    row, p = tid // (ck // 8), tid % (ck // 8)
+    src = (row * ldx + k0 + p * 8) // 2  # one address: the thread's rows are ``per`` apart, the steps 2 ``ck`` B
 
     def load(j):
         return [
@@ -113,16 +123,16 @@ def mma_stream(tid, x, ldx, m, bm, bn, k0, kt, ops, xl, wl, cl, lin):
                     src,
                     vec_width=4,
                     dtype=T.i32,
-                    soffset_bytes=i * 32 * ldx * 2 + j * CK * 2,
+                    soffset_bytes=i * per * ldx * 2 + j * ck * 2,
                 )
             )
-            for i in range(rows // 32)
+            for i in range(rows // per)
         ]
 
     def store(j, v):
-        dst = xl + row * CST + p * 4
-        for i in range(rows // 32):
-            fx.ptr_store(v[i], dst + ((j % 2) * rows + i * 32) * CST)
+        dst = xl + row * st + p * 4
+        for i in range(rows // per):
+            fx.ptr_store(v[i], dst + ((j % 2) * rows + i * per) * st)
 
     vec = fx.Vector.make_type(4, fx.Int32)
     pend = {j: load(j) for j in range(min(xd, steps))}
@@ -133,10 +143,10 @@ def mma_stream(tid, x, ldx, m, bm, bn, k0, kt, ops, xl, wl, cl, lin):
     gpu.barrier()
     acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(units)]
     for j in range_constexpr(steps):
-        for q in range_constexpr(CK // KM):
-            a = _operand(tid, j * (CK // KM) + q, ops, wl).bitcast(fx.BFloat16)
+        for q in range_constexpr(ck // KM):
+            a = _operand(tid, j * (ck // KM) + q, ops, wl).bitcast(fx.BFloat16)
             for t in range_constexpr(units):
-                at = ((j % 2) * rows + t * 16 + lane % 16) * CST
+                at = ((j % 2) * rows + t * 16 + lane % 16) * st
                 xb = fx.Vector(
                     fx.ptr_load(
                         xl + at + q * (KM // 2) + (lane // 16) * 4, result_type=vec

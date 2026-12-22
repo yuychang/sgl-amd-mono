@@ -1123,7 +1123,9 @@ class Wide:
     def _reads_tiled(self, pk, b) -> bool:
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
-        return lay.in_proj_tiled(b, self._cfg(b).inp, pk.ip_fmt, _layer_opt())
+        return lay.in_proj_tiled(
+            b, self.L, self._cfg(b).inp, pk.ip_fmt, _layer_opt()
+        )
 
     def _tile_in_proj(self) -> None:
         """At build: the tiled in_proj copy of every layer that some bucket's launch reads (``OPT_IP_REG``)."""

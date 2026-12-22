@@ -53,14 +53,15 @@ def test_tiled_in_proj_only_where_its_operands_fit() -> None:
     for L in wide.SUPPORTED_L:
         for b in wide.buckets(L):
             inp = _inp(b, L)
-            on = lay.in_proj_tiled(b, inp, wfmt.BF16, opt.OPT_IP_REG)
-            assert on == (b <= ip_reg.MAX_ROWS), (b, L)
+            on = lay.in_proj_tiled(b, L, inp, wfmt.BF16, opt.OPT_IP_REG)
+            # no bucket with more heads than CTAs: its build takes OPT_HEADS_EARLY's row-major half tiles
+            assert on == (b <= ip_reg.MAX_ROWS and b // L * 12 <= 256), (b, L)
             if on:
                 kt = 7168 // inp.ks
-                assert inp.bm >= b and kt == 256 * ip_reg.XR and kt % ip_reg.CK == 0
+                assert inp.bm >= b and kt == 256 * ip_reg.XR and kt % 128 == 0
                 assert 4 * sum(ip_reg.lds_words(b, inp.bm, kt)) <= (160 - 3) << 10, b
-            assert not lay.in_proj_tiled(b, inp, wfmt.BF16, opt.WIDE_OPT)
-            assert not lay.in_proj_tiled(b, inp, wfmt.FP8, opt.OPT_IP_REG)
+            assert not lay.in_proj_tiled(b, L, inp, wfmt.BF16, opt.WIDE_OPT)
+            assert not lay.in_proj_tiled(b, L, inp, wfmt.FP8, opt.OPT_IP_REG)
 
 
 def test_head_split_gives_every_part_a_cta() -> None:
@@ -89,7 +90,7 @@ def test_wide_hands_each_bucket_its_in_proj(monkeypatch) -> None:
     w = object.__new__(wide.Wide)
     w.L = 8
     assert w._in_proj(pk, 16) is tiles and w._in_proj(pk, 64) is tiles
-    assert w._in_proj(pk, 128) is row_major
+    assert w._in_proj(pk, 192) is row_major
     monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT")
     assert w._in_proj(pk, 16) is row_major
 

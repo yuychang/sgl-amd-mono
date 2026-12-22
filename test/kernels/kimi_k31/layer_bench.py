@@ -685,7 +685,7 @@ def run(args, m, rank, dev, cpu):
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
     reg = {
-        o: lay.in_proj_tiled(m, c.inp, wfmt.BF16, o)
+        o: lay.in_proj_tiled(m, L, c.inp, wfmt.BF16, o)
         for o, c in zip([args.opt] + arm_opts, arm_cfgs)
     }
     tiled = [wfmt.tile_bf16(w[1]) for w in wsets] if any(reg.values()) else []

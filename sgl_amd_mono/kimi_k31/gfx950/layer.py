@@ -180,13 +180,15 @@ def plan(
     return p.check(), pp, po
 
 
-def in_proj_tiled(m, inp, ip_fmt, opt):
-    """Whether a build of m rows with in_proj config ``inp`` reads ``w_ip`` from Kimi-K3's tiled copy (OPT_IP_REG)."""
+def in_proj_tiled(m, L, inp, ip_fmt, opt):
+    """Whether a build of m rows (L a request) with in_proj config ``inp`` reads ``w_ip`` from Kimi-K3's tiled copy
+    (OPT_IP_REG). Not with more KDA heads than CTAs: OPT_HEADS_EARLY's half tiles serve those buckets."""
     return bool(
         opt & OPT_IP_REG
         and ip_fmt == wfmt.BF16
         and m <= min(ip_reg.MAX_ROWS, inp.bm)
         and inp.bn == 128
+        and (m // L) * k1.NH <= BLOCKS
     )
 
 
@@ -449,7 +451,7 @@ def kda_layer(
     # in_proj task) and issue those loads before that task (ring builds with an f32 state: read only)
     n_k = (m // L) * k1.NH
     # its weights take the registers: no head's loads are held across in_proj then
-    ip_regs = in_proj_tiled(m, gi, ip_fmt, opt)
+    ip_regs = in_proj_tiled(m, L, gi, ip_fmt, opt)
     kda_base = max(m, n_u, BLOCKS - n_i)
     kda_ahead = bool(
         opt & OPT_KDA_AHEAD
@@ -488,6 +490,7 @@ def kda_layer(
         and (k1.NH - n_e) * n_req <= BLOCKS
     )
     n_e = n_e if heads_early else 0
+    assert not (heads_early and ip_regs), (m, L)  # one of them reads the tiled copy
     ne_tiles = 2 + 4 * n_e  # early column tiles: f_a, beta, then (head, part)
     ne_tasks = ne_tiles * 2 * gi.ks
     nn_ct = ip_ct - n_e  # the other column tiles a part
