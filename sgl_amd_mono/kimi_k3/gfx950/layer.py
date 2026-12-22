@@ -53,6 +53,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages import moe as k2b
 from sgl_amd_mono.kimi_k3.gfx950.stages import oproj as k2a
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+from sgl_amd_mono.kimi_k3.gfx950.stages.route8 import stage_route8
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     slice_loads,
@@ -162,6 +163,9 @@ OPT_O_DEAD = 8192
 # it); the prefix rows after. Needs OPT_SENT; replaces OPT_PRELOAD's loads.
 # The same bits.
 OPT_SLICE_SPLIT = 1 << 24
+# The top-16 selection on the route CTA's eight waves, not on one
+# (stages.route8). Needs OPT_RLOG_PARTS. The same bits.
+OPT_ROUTE8 = 1 << 28
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -438,6 +442,7 @@ def build(key: K2Build):
     assert not key.opt & OPT_SLICE_SPLIT or key.opt & OPT_SENT, (
         "OPT_SLICE_SPLIT reduces the sentinel form"
     )
+    assert not key.opt & OPT_ROUTE8 or key.opt & OPT_RLOG_PARTS
     lay = scratch_layout(key)
     play = peer_layout(s)
     half = peer_bytes(s) // 2
@@ -758,7 +763,7 @@ def build(key: K2Build):
                 stamp(on, tls, tid, 9)
                 stamp(on, tls, tid, 13)
                 if bid < s:
-                    k2b.stage_route(c, bid)
+                    (stage_route8 if key.opt & OPT_ROUTE8 else k2b.stage_route)(c, bid)
                 stamp(on, tls, tid, 10)
                 if (bid >= H0) & (bid < H0 + s):
                     k2b.stage_h(c, bid - H0)

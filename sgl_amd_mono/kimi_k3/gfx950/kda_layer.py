@@ -51,6 +51,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     NH,
     PROJ,
 )
+from sgl_amd_mono.kimi_k3.gfx950.stages.route8 import stage_route8
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     slice_loads,
     slice_loads_split,
@@ -88,14 +89,14 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
 
 def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
     """Whether this launch runs these two builds' work: one request, the ReplaySSM
-    ring, a bf16 o_proj and K2's default options."""
+    ring, a bf16 o_proj and K2's default options, with OPT_ROUTE8 or not."""
     return (
         k1.tokens == k1.qlen == k2_key.tokens
         and k1.ring
         and not (k1.delta or k1.debug or k1.init_committed)
         and k2_key.nblocks == k1.nblocks + int(k1.write_idx >= 0)
         and k2_key.reset == (k1.write_idx >= 0)
-        and k2_key.opt == k2.K2_OPT
+        and k2_key.opt & ~k2.OPT_ROUTE8 == k2.K2_OPT
         and k2_key.ofmt == k2a.O_BF16
         and k2_key.fold
         and k2_key.reduce
@@ -277,7 +278,9 @@ def build(key: KdaLayerBuild):
         f"_w{k1.wfmt}"
         + ("_b1" if k1.state_bf16 else "")
         + ("_sf" if k1.split_fab else "")
+        + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
     )
+    route = stage_route8 if kk.opt & k2.OPT_ROUTE8 else k2b.stage_route
 
     def k1_context(a, lds, st, scratch, mb, put_core, tid, bid):
         """The names ``attention.kda``'s stages read (its ``build``'s dict)."""
@@ -469,7 +472,7 @@ def build(key: KdaLayerBuild):
                 stamp(on, tls, tid, 9)
                 stamp(on, tls, tid, 13)
                 if bid < s:
-                    k2b.stage_route(c, bid)
+                    route(c, bid)
                 stamp(on, tls, tid, 10)
                 if (bid >= k2.H0) & (bid < k2.H0 + s):
                     k2b.stage_h(c, bid - k2.H0)

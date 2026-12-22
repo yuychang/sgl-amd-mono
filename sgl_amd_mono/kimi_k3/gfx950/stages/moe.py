@@ -777,6 +777,18 @@ def _route_rank(lane, keys, sigs, lds, c=None):
     total = base
     if const_expr(c is not None):
         mark(c, 41)  # route: the candidates placed
+    ev = rank_list(lane, lds, total, c)
+    if total > 64:
+        ev, _ = _route_extract2(lane, keys, sigs, lds)
+    sv = fx.ptr_load(lds + fx.min(fx.max(ev, 0), fx.Int32(E - 1))).bitcast(fx.Int32)
+    return ev, sv
+
+
+@flyc.jit
+def rank_list(lane, lds, total, c=None):
+    """The first TOPK experts, in lanes 0 .. 15, of the ``total`` candidates' u64s at
+    ``lds`` + CAND0 (64 at most, zeros past them): each lane takes one and counts
+    the larger ones."""
     j = fx.min(lane, fx.Int32(63))
     mine = (
         fx.Uint64(fx.Uint32(fx.ptr_load(lds + (CAND0 + 2 * j + 1)).bitcast(fx.Int32)))
@@ -803,11 +815,9 @@ def _route_rank(lane, keys, sigs, lds, c=None):
     ex = fx.Int32(1023) - fx.Int32(fx.Uint32(mine & fx.Uint64(0x3FF)))
     if (lane < lim) & (rank < TOPK):
         fx.ptr_store(ex.bitcast(fx.Float32), lds + (CAND0 + rank))
-    ev = fx.ptr_load(lds + (CAND0 + fx.min(lane, fx.Int32(TOPK - 1)))).bitcast(fx.Int32)
-    if total > 64:
-        ev, _ = _route_extract2(lane, keys, sigs, lds)
-    sv = fx.ptr_load(lds + fx.min(fx.max(ev, 0), fx.Int32(E - 1))).bitcast(fx.Int32)
-    return ev, sv
+    return fx.ptr_load(lds + (CAND0 + fx.min(lane, fx.Int32(TOPK - 1)))).bitcast(
+        fx.Int32
+    )
 
 
 def _okey(v):
@@ -815,6 +825,34 @@ def _okey(v):
     b = v.bitcast(fx.Int32)
     neg = b < fx.Int32(0)
     return fx.Uint32(neg.select(~b, b ^ fx.Int32(-2147483648)))
+
+
+def route_key(lg, bias):
+    """An expert's (sort key, sigmoid) from its logit: sigmoid (v_rcp) + bias."""
+    sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
+    sc = sg + bias
+    # a NaN logit (a warmup's garbage row) ranks last
+    key = _okey((sc == sc).select(sc, fx.Float32(-3.0e38)))
+    return key, (sg == sg).select(sg, fx.Float32(0.0))
+
+
+@flyc.jit
+def put_route(c, t, ev, sv):
+    """Token t's picks ``ev`` and their sigmoids ``sv`` (lanes 0 .. 15, in rank order)
+    -> ROUTE, renormalized."""
+    lane = c["lane"]
+    total = fx.Float32(0.0)
+    for j in range_constexpr(TOPK):
+        # summed serially in rank order (aiter's renorm)
+        total = total + read_lane_i32(sv, j).bitcast(fx.Float32)
+    inv = fx.Float32(1.0) / total
+    if lane < TOPK:
+        c["put"](
+            c["route"],
+            t * 2 * TOPK + lane,
+            fx.min(fx.max(ev, 0), fx.Int32(E - 1)),
+        )
+        c["put"](c["route"], t * 2 * TOPK + TOPK + lane, sv.bitcast(fx.Float32) * inv)
 
 
 @flyc.jit
@@ -868,30 +906,14 @@ def stage_route(c, t):
         stamp(c["tl_on"], c["tls"], c["tid"], 14)
         keys, sigs = [], []
         for i in range_constexpr(per):
-            lg = lgs[i]
-            sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
-            sc = sg + bias[i]
-            # a NaN logit (a warmup's garbage row) ranks last
-            keys.append(_okey((sc == sc).select(sc, fx.Float32(-3.0e38))))
-            sigs.append((sg == sg).select(sg, fx.Float32(0.0)))
+            key, sig = route_key(lgs[i], bias[i])
+            keys.append(key)
+            sigs.append(sig)
         stamp(c["tl_on"], c["tls"], c["tid"], 17)  # keys (sigmoid + bias)
         if const_expr(route_v == 2):
             ev, sv = _route_rank(lane, keys, sigs, red, c)
             stamp(c["tl_on"], c["tls"], c["tid"], 19)  # selected and ranked
-            total = fx.Float32(0.0)
-            for j in range_constexpr(TOPK):
-                # summed serially in rank order (aiter's renorm)
-                total = total + read_lane_i32(sv, j).bitcast(fx.Float32)
-            inv = fx.Float32(1.0) / total
-            if lane < TOPK:
-                c["put"](
-                    c["route"],
-                    t * 2 * TOPK + lane,
-                    fx.min(fx.max(ev, 0), fx.Int32(E - 1)),
-                )
-                c["put"](
-                    c["route"], t * 2 * TOPK + TOPK + lane, sv.bitcast(fx.Float32) * inv
-                )
+            put_route(c, t, ev, sv)
         else:
             _route_radix(c, t, lane, red, keys, sigs, per)
     gpu.barrier()

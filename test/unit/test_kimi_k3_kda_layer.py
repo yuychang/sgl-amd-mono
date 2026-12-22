@@ -81,8 +81,10 @@ def test_the_lds_fits_a_workgroup():
 
 
 @pytest.mark.parametrize("write", [False, True])
-def test_it_takes_the_served_builds(write):
-    assert kl.supported(*_keys(write=write))
+@pytest.mark.parametrize("extra", [0, k2.OPT_ROUTE8])
+def test_it_takes_the_served_builds(write, extra):
+    k1, kk = _keys(write=write)
+    assert kl.supported(k1, msgspec.structs.replace(kk, opt=k2.K2_OPT | extra))
 
 
 @pytest.mark.parametrize(
