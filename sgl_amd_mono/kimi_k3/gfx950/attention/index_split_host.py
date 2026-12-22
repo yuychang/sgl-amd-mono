@@ -45,8 +45,13 @@ def table_width(layers) -> Optional[int]:
 def agreed_refusal(layers, rows: int, group) -> Optional[str]:
     """The first rank's ``refusal``, or None where no rank has one. A rank alone can lack
     SGLang's selector (its JIT build failed there); the others must not wait for it."""
+    return agreed(refusal(layers, rows), group)
+
+
+def agreed(why: Optional[str], group) -> Optional[str]:
+    """The first rank's reason, or None where no rank has one."""
     whys = [None] * dist.get_world_size(group)
-    dist.all_gather_object(whys, refusal(layers, rows), group=group)
+    dist.all_gather_object(whys, why, group=group)
     return next((why for why in whys if why is not None), None)
 
 

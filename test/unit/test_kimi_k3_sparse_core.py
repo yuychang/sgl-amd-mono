@@ -4,8 +4,9 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
-from sgl_amd_mono.common.plan import BLOCKS, WAVES
+from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_core as sc
 
 
@@ -87,3 +88,65 @@ def test_other_shapes_go_back_to_sglang():
         attend(q_nope=q, q_rope=None, kv=torch.zeros(4, 1, 576).bfloat16(), slots=slots),
     ):
         assert got is None
+
+
+def test_the_joined_launch_reads_every_position_quad_once():
+    """dsa_core: a head thread's quad against the attention CTA, wave and lane that take it."""
+    row, tid = np.meshgrid(np.arange(sc.ROWS), np.arange(THREADS), indexing="ij")
+    wrote = row * THREADS + tid
+    cta, key = np.meshgrid(np.arange(BLOCKS), np.arange(sc.KEYS), indexing="ij")
+    read = cta % sc.ROWS * THREADS + cta // sc.ROWS * (sc.KEYS // 4) + key // 4
+    # four keys a quad
+    assert np.array_equal(np.sort(read[:, ::4], axis=None), np.sort(wrote, axis=None))
+
+
+def test_the_joined_launchs_attention_fits_in_the_selects_lds():
+    from sgl_amd_mono.kimi_k3.gfx950.attention import dsa_core as dc
+
+    dc.build(dc.DsaCoreBuild())  # its asserts: the attention's words inside the select's
+
+
+def _joined():
+    """DsaCore's hooks for one layer, its launches recorded in place of run."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import dsa_core_host as host
+
+    core, ran = object.__new__(host.DsaCore), []
+    core._launch = lambda **operands: ran.append(operands)
+    attn = SimpleNamespace(w_vc=None, attn_mqa=SimpleNamespace(scaling=0.1))
+    hooks = core.hooks_of(3, attn, None)
+    query = SimpleNamespace(
+        payload=torch.zeros(sc.ROWS, 32, 64), scale=torch.zeros(sc.ROWS, 1, 4, 16, 4)
+    )
+    index = dict(
+        query=query, weights=torch.zeros(sc.ROWS, 32), buffers=(None, None),
+        request_tables=torch.zeros(1, 4), row_ends=None,
+    )  # fmt: skip
+    q = dict(q_nope=torch.zeros(sc.ROWS, sc.HEADS, sc.LAT), q_rope=None, kv=None)
+    return hooks, ran, index, q
+
+
+def test_the_joined_launch_waits_for_the_attention_hook():
+    """It reads KV rows SGLang stores between the two hooks: launched at the first, a query
+    that selects this step's own tokens would attend to what the rows held before."""
+    (topk, attend, settled), ran, index, q = _joined()
+    slots = topk(**index)
+    assert not ran
+    attend(**q, slots=slots)
+    assert len(ran) == 1 and ran[0]["slots"] is slots
+    settled()
+
+
+def test_a_slot_list_read_too_early_or_never_filled_is_an_error():
+    (topk, attend, settled), ran, index, q = _joined()
+    slots = topk(**index)
+    with pytest.raises(AssertionError, match="never reached"):
+        settled()
+    with pytest.raises(AssertionError, match="another slot list"):
+        attend(**q, slots=slots.clone())
+    assert not ran
+
+
+def test_without_a_select_of_its_own_the_attention_is_sglangs():
+    (_, attend, settled), ran, _, q = _joined()
+    assert attend(**q, slots=torch.zeros(sc.ROWS, sc.TOPK)) is None and not ran
+    settled()
