@@ -23,7 +23,7 @@ x is rounded to bf16 once, as there. Every rank computes the same x.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
@@ -32,6 +32,7 @@ from sgl_amd_mono.common.ops import (
     CM_SYS,
     bf16_round,
     butterfly,
+    fresh,
     hw_exp2,
     hw_rsq,
     rsrc,
@@ -122,6 +123,11 @@ def _loads(c, t, q):
     if not c.get("reset", False):  # else the prefix restarts at the attention's output
         pre_in = a["prefix_in"] if "prefix_in" in a else a["prefix"]
         got["pre"] = ld(pre_in, t * HIDDEN + col)
+    # every load is out before the first is waited for: the scheduler keeps to the barrier, and the opaque
+    # moves keep the two words only the sums use from being loaded in the sums' branch
+    rocdl.sched_barrier(0)
+    for n in ("w", "q"):
+        got[n] = [fresh(got[n][0]), fresh(got[n][1])]
     return got
 
 

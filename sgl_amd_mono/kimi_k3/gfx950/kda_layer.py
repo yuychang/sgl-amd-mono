@@ -31,7 +31,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.ops import KernArgs, ld_i32, sload64, uniform, wait_vmem
+from sgl_amd_mono.common.ops import KernArgs, fresh, ld_i32, sload64, uniform, wait_vmem
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -553,6 +553,9 @@ def build(key: KdaLayerBuild):
             bases = [sload64(a.peers + fx.Int64(8 * p)) for p in range(TP)]
             a2 = {**vars(a), "x_dbg": 0}
             par = uniform(ld_i32(epoch, 0)) % 2
+            if const_expr(kk.opt & k2.OPT_QUARTERS):
+                # K2's lane math apart from K1's: shared, LLVM keeps it in registers under in_proj (a spill)
+                tid = fresh(tid) & (THREADS - 1)
             c = k2_context(
                 a2, lds, rl, st, a.scratch, own, bases, par, layer, mb2, rank, tid, bid
             )  # fmt: skip
