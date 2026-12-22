@@ -76,12 +76,16 @@ class KdaRunBuild(msgspec.Struct, frozen=True):
     layers: int = 2
     hold: bool = False  # the next layer's in_proj only once its stream is in: a control
     seam: str = "columns"
+    # >= 0: no in_proj on the seam's CTAs, which could read theirs only after the seam. All 393 row groups on the
+    # others, two each, the second's first ``ahead`` chunks (of 7) read as early as the first group
+    ahead: int = -1
 
 
 def supported(key: KdaRunBuild) -> bool:
     """Runs of one bank depth: no block-write layer among them yet."""
     return (
         one.supported(key.k1, key.k2) and key.k1.write_idx < 0 and 1 < key.layers <= MAX_LAYERS and key.seam in SEAMS
+        and key.ahead <= kda.PER_WAVE and 2 * (BLOCKS - SEAMS[key.seam].ctas) >= kda.GEMV_TASKS
     )
 
 
@@ -153,9 +157,19 @@ def _layer(f, key, m, li):
     if const_expr(key.hold):
         if (li > 0) & (bid >= ctas):
             _stream_in(c1, bid)
-    rg0 = KDA_TASKS + 2 * (bid - KDA_TASKS)
-    if (bid >= KDA_TASKS) & (rg0 < kda.GEMV_TASKS):
-        kda.gemv_two(c1, rg0)
+    if const_expr(key.ahead >= 0):
+        rg0 = 2 * (bid - ctas)
+        holds = (bid >= ctas) & (rg0 < kda.GEMV_TASKS)
+        accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+        if holds:
+            accs = kda.gemv_ahead(c1, rg0, key.ahead)
+        if holds & (bid >= KDA_TASKS):
+            kda.gemv_put(c1, rg0, accs)
+        c1["one"], c1["put_after"] = 0, (holds, rg0, accs)
+    else:
+        rg0 = KDA_TASKS + 2 * (bid - KDA_TASKS)
+        if (bid >= KDA_TASKS) & (rg0 < kda.GEMV_TASKS):
+            kda.gemv_two(c1, rg0)
     kda.kda_tasks(c1, on, c1["tls"])
     # ---------------------------------------------------- K2
     a = operands(base, *K2_PTRS, "blocks", "blk_sm", "blk_sr")
@@ -185,6 +199,7 @@ def build(key: KdaRunBuild):
     name = (
         f"k3_mono_kda_run{key.layers}_s{f.s}_nb{kk.nblocks}_t{int(f.timeline)}_w{key.k1.wfmt}_{key.seam}"
         + ("_hold" if key.hold else "")
+        + (f"_a{key.ahead}" if key.ahead >= 0 else "")
         + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
     )
 

@@ -69,3 +69,10 @@ def test_a_seam_names_its_duties():
     for seam in kr.SEAMS.values():
         assert 0 < seam.flags <= seam.ctas and all(callable(getattr(seam, f)) for f in ("attention", "attention_deferred", "mlp"))
     assert one.ColumnSeam in kr.SEAMS.values()
+
+
+def test_early_in_proj_covers_every_row_group_off_the_seam():
+    seam = kr.SEAMS["columns"]
+    held = [2 * (b - seam.ctas) + j for b in range(seam.ctas, kr.BLOCKS) for j in range(2) if 2 * (b - seam.ctas) < kda.GEMV_TASKS]
+    assert sorted(g for g in held if g < kda.GEMV_TASKS) == list(range(kda.GEMV_TASKS))
+    assert kr.supported(key(ahead=6)) and not kr.supported(key(ahead=kda.PER_WAVE + 1))
