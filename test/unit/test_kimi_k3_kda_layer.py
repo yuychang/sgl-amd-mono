@@ -81,10 +81,15 @@ def test_the_lds_fits_a_workgroup():
 
 
 @pytest.mark.parametrize("write", [False, True])
-@pytest.mark.parametrize("extra", [0, k2.OPT_ROUTE8])
+@pytest.mark.parametrize("extra", [0, k2.OPT_ROUTE8, k2.OPT_TABLE_FIRST])
 def test_it_takes_the_served_builds(write, extra):
     k1, kk = _keys(write=write)
     assert kl.supported(k1, msgspec.structs.replace(kk, opt=k2.K2_OPT | extra))
+
+
+def test_the_routing_options_are_off_and_apart_from_the_served_bits():
+    both = k2.OPT_ROUTE8 | k2.OPT_TABLE_FIRST
+    assert k2.OPT_ROUTE8 != k2.OPT_TABLE_FIRST and not k2.K2_OPT & both
 
 
 @pytest.mark.parametrize(

@@ -166,6 +166,10 @@ OPT_SLICE_SPLIT = 1 << 24
 # The top-16 selection on the route CTA's eight waves, not on one
 # (stages.route8). Needs OPT_RLOG_PARTS. The same bits.
 OPT_ROUTE8 = 1 << 28
+# The route table, and the first gate/up task's weights issued from it, before
+# the wait on the quantized latent, not after (lightseekorg/tokenspeed#4385).
+# The same bits.
+OPT_TABLE_FIRST = 1 << 29
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -771,8 +775,9 @@ def build(key: K2Build):
                 stamp(on, tls, tid, 2)
             # ---- the routed experts
             # the latent (ready ~10 us before the route) quantized first
-            k2b.load_latq(c)
-            stamp(on, tls, tid, 12)
+            if const_expr(not key.opt & OPT_TABLE_FIRST):
+                k2b.load_latq(c)
+                stamp(on, tls, tid, 12)
             # the route table from a bitmask's wave scan
             nu = k2b.load_route2(c)
             stamp(on, tls, tid, 11)
@@ -782,6 +787,9 @@ def build(key: K2Build):
             # whose early work ends first (the AttnRes / route CTAs start ug last)
             task = BLOCKS - 1 - bid
             ops = k2b.ug_loads(c, fx.min(task, last), task < total)
+            if const_expr(key.opt & OPT_TABLE_FIRST):
+                k2b.load_latq(c)
+                stamp(on, tls, tid, 12)
             # two tasks a turn, each prefetch under the other's compute, so a
             # prefetch stays in its operand registers (no loop-carried copy)
             while task + BLOCKS < total:

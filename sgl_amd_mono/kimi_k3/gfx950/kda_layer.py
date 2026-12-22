@@ -89,14 +89,14 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
 
 def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
     """Whether this launch runs these two builds' work: one request, the ReplaySSM
-    ring, a bf16 o_proj and K2's default options, with OPT_ROUTE8 or not."""
+    ring, a bf16 o_proj and K2's default options, with either routing option."""
     return (
         k1.tokens == k1.qlen == k2_key.tokens
         and k1.ring
         and not (k1.delta or k1.debug or k1.init_committed)
         and k2_key.nblocks == k1.nblocks + int(k1.write_idx >= 0)
         and k2_key.reset == (k1.write_idx >= 0)
-        and k2_key.opt & ~k2.OPT_ROUTE8 == k2.K2_OPT
+        and k2_key.opt & ~(k2.OPT_ROUTE8 | k2.OPT_TABLE_FIRST) == k2.K2_OPT
         and k2_key.ofmt == k2a.O_BF16
         and k2_key.fold
         and k2_key.reduce
@@ -281,6 +281,7 @@ def build(key: KdaLayerBuild):
         + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
     )
     route = stage_route8 if kk.opt & k2.OPT_ROUTE8 else k2b.stage_route
+    table_first = bool(kk.opt & k2.OPT_TABLE_FIRST)
 
     def k1_context(a, lds, st, scratch, mb, put_core, tid, bid):
         """The names ``attention.kda``'s stages read (its ``build``'s dict)."""
@@ -478,14 +479,18 @@ def build(key: KdaLayerBuild):
                     k2b.stage_h(c, bid - k2.H0)
             if bid >= NA:
                 stamp(on, tls, tid, 2)
-            k2b.load_latq(c)
-            stamp(on, tls, tid, 12)
+            if const_expr(not table_first):
+                k2b.load_latq(c)
+                stamp(on, tls, tid, 12)
             nu = k2b.load_route2(c)
             stamp(on, tls, tid, 11)
             total = nu * k2b.UG_GROUPS
             last = total - 1
             task = BLOCKS - 1 - bid
             ops = k2b.ug_loads(c, fx.min(task, last), task < total)
+            if const_expr(table_first):
+                k2b.load_latq(c)
+                stamp(on, tls, tid, 12)
             while task + BLOCKS < total:
                 ops_b = k2b.ug_loads(c, task + BLOCKS)
                 k2b.stage_ug(c, task, ops)
