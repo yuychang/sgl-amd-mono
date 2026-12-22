@@ -16,7 +16,7 @@ the reference squares; the difference is below bf16 output rounding).
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import (
@@ -158,6 +158,16 @@ def attnres_row(
     ]
     cws = [cwv[k][e] for k in range(2) for e in range(4)]
 
+    def norm_w():
+        return fx.Vector(
+            bo.buffer_load(
+                rsrc(w_o), (rank * sl + 8 * q) // 2, vec_width=4, dtype=T.i32
+            )
+        )
+
+    ahead = bool(c.get("w_ahead"))
+    wv = norm_w() if const_expr(ahead) else None
+
     def dot(a, b):
         s = a[0] * b[0]
         for e in range_constexpr(1, 8):
@@ -193,39 +203,61 @@ def attnres_row(
         tot = wave_sum(live.select(vals[j], z))
         if lane == 0:
             fx.ptr_store(tot, red + wave * nv + j)
+    if const_expr(ahead):
+        # in before the push: past the branch that pushes, a wait for wv is a wait for the pushes too
+        rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if tid < nx:
+
+    def push():
         mine = fx.ptr_load(red + tid)
         for w in range_constexpr(1, WAVES):
             mine = mine + fx.ptr_load(red + w * nv + tid)
         for p in range_constexpr(8):
             c["put"](c["xs_of"](p), (rank * m + row) * nv + tid, mine)
+
+    def take(t, own=None):
         got = c["poll"](
-            [(c["xs_own"], (src * m + row) * nv + tid, 1) for src in range(8)]
+            [
+                (own or c["xs_own"], (src * m + row) * nv + t, 1) for src in range(8)
+            ]
         )
         total = got[0][0].bitcast(fx.Float32)
         for src in range_constexpr(1, 8):
             total = total + got[src][0].bitcast(fx.Float32)
-        fx.ptr_store(total, red + WAVES * nv + tid)
+        fx.ptr_store(total, red + WAVES * nv + t)
         if const_expr(gcache is not None):
             # thread 2 R + k holds the bank entry at cache index gc_pairs(nc) + k; thread R + r the
             # prefix's (r, nvb), snapshot nvb's entries once the prefix is written
             if const_expr(nvb > nc):
-                if tid >= 2 * r_n:
+                if t >= 2 * r_n:
                     bo.buffer_store(
                         total,
                         rsrc(gcache),
-                        row * gcw + ncp + tid - 2 * r_n,
+                        row * gcw + ncp + t - 2 * r_n,
                         cache_modifier=CM_DEV,
                     )
             if const_expr(bool(write)):
-                if (tid >= r_n) & (tid < 2 * r_n):
+                if (t >= r_n) & (t < 2 * r_n):
                     bo.buffer_store(
                         total,
                         rsrc(gcache),
-                        row * gcw + gc_pairs(nvb) + tid - r_n,
+                        row * gcw + gc_pairs(nvb) + t - r_n,
                         cache_modifier=CM_DEV,
                     )
+
+    if const_expr(bool(c.get("apart"))):
+        # OPT_POLL_APART: wave 0 pushes, wave 1 polls and has no push of its own to wait for
+        assert nx <= 64 and WAVES > 1
+        if tid < nx:
+            push()
+        gpu.barrier()
+        own, t1 = c["xs_own"], tid - 64
+        if (t1 >= 0) & (t1 < nx):
+            take(t1, own)
+    else:
+        if tid < nx:
+            push()
+            take(tid)
     if const_expr(gcache is not None and nx < nv):
         if (tid >= nx) & (tid < nv):
             fx.ptr_store(cached, red + WAVES * nv + tid)
@@ -261,9 +293,8 @@ def attnres_row(
             t = t if r == s else t + t
             ssm = t if ssm is None else ssm + t
     inv_o = hw_rsq(ssm * (1.0 / h) + eps_o)
-    wv = fx.Vector(
-        bo.buffer_load(rsrc(w_o), (rank * sl + 8 * q) // 2, vec_width=4, dtype=T.i32)
-    )
+    if const_expr(not ahead):
+        wv = norm_w()
     ws = [x for e in range(4) for x in bf2_f32(wv[e])]
     out, mix = [], []
     for e in range_constexpr(8):
