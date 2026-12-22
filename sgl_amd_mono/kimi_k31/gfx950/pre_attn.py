@@ -53,6 +53,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import attnres_row, red_words, scalars
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import _arrive_all, dev_emit
+from sgl_amd_mono.kimi_k31.gfx950.stages.kda_wide import KDA_INTS, KDA_PTRS
 from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit, f32_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
@@ -71,48 +72,6 @@ def fold_up(w_up, w_n, rank):
     its columns (host side, once at load)."""
     rows = w_up[rank * SL : (rank + 1) * SL]
     return (rows.float() * w_n.float()[None, :]).to(rows.dtype).contiguous()
-
-
-# the KDA stage's arguments, an int64 table (``kda_table``): pointers, then strides
-KDA_PTRS = (
-    "w_fb",
-    "conv_w",
-    "conv_st",
-    "a_log",
-    "dt_bias",
-    "on_w",
-    "rstate",
-    "st_idx",
-    "num_acc",
-    "ring_k",
-    "ring_v",
-    "ring_g",
-    "ring_b",
-    "core_out",
-    "conv_win",
-    "win_row",
-    "w_ip_scale",
-    "w_ip_fab",
-    "w_o_scale",
-    "rstate0",
-    "init_slot",
-)
-KDA_INTS = (
-    "cs_seq",
-    "cs_dim",
-    "cs_tok",
-    "rs_seq",
-    "st_stride",
-    "rk_seq",
-    "rv_seq",
-    "rg_seq",
-    "rb_seq",
-    "ring_len",
-    "cw_seq",
-    "cw_tok",
-    "cw_q",
-    "rs0_seq",
-)
 
 
 def kda_table(
