@@ -1063,6 +1063,8 @@ def kda_layer(
                             rl.w.ptr,
                             ip_reg.n_lds(m),
                         )
+                        # every wave's loads, and the flags its seam row still owes a peer, are issued before a wave polls
+                        gpu.barrier()
                         pre._rows_wait(
                             ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
                         )

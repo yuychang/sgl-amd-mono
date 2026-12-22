@@ -634,5 +634,8 @@ def kda_parts(c, lds, split):
     """Every part of every head, at most one a CTA: the lead parts on CTAs 0 .., then part 1's, .."""
     n = (c["S"] // c["L"]) * NH
     t = c["bid"]
+    # the CTA may have made an in_proj tile just now: its pairs are all issued before one of its waves polls for them
+    # (a polling wave can keep the others of its CTA from issuing)
+    gpu.barrier()
     if t < n * split:
         kda_part(c, (t % n) // NH, (t % n) % NH, t // n, split, lds)
