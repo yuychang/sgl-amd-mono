@@ -88,6 +88,7 @@ _STREAM = fx.Stream(None)
 class KdaLayerBuild(msgspec.Struct, frozen=True):
     k1: kda.KdaPreBuild
     k2: k2.K2Build
+    x_direct: bool = False  # the KDA tasks' CTAs take x from memory straight into LDS
 
 
 def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
@@ -282,6 +283,7 @@ def build(key: KdaLayerBuild):
         + ("_b1" if k1.state_bf16 else "")
         + ("_sf" if k1.split_fab else "")
         + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
+        + ("_xd" if key.x_direct else "")
     )
     route = stage_route8 if kk.opt & k2.OPT_ROUTE8 else k2b.stage_route
     table_first = bool(kk.opt & k2.OPT_TABLE_FIRST)
@@ -298,7 +300,7 @@ def build(key: KdaLayerBuild):
             "ring": True, "init_committed": False, "wfmt": k1.wfmt,
             "state_bf16": k1.state_bf16, "split_fab": k1.split_fab,
             "gate_local": False, "put": mb.put, "poll": mb.poll, "put_core": put_core,
-            "order": True,
+            "order": True, "x_direct": key.x_direct,
             "red": lds.red.ptr, "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "gacc": gl.gacc.ptr, "fa": kl.pin.ptr, "nrm": kl.nrm.ptr, "gl": kl.gl.ptr,
             "qkl": kl.qkl.ptr, "decay": kl.decay.ptr, "vloc": kl.vloc.ptr,
