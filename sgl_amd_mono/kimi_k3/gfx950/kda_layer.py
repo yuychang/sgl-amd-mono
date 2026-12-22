@@ -470,6 +470,9 @@ def build(key: KdaLayerBuild):
         return _BUILDS[key]
     assert supported(key.k1, key.k2), key
     assert not key.drain or key.k2.timeline, "drain is a stamped build's"
+    # a bank-writing layer's K1 seam stores the row its own thread reads back at the MLP seam; the two seams divide
+    # the row over CTAs differently, and across XCDs the plain store and load are not coherent
+    assert not key.mlp_seam_only or key.k1.write_idx < 0, "one seam type in a bank-writing layer"
     k1, kk = key.k1, key.k2
     f = frame(key)
     s, timeline = f.s, f.timeline
