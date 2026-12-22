@@ -17,6 +17,9 @@ attention hands o_proj the same TP-local 12-head core as without it.
 
 from __future__ import annotations
 
+import logging
+import os
+
 import msgspec
 
 try:
@@ -27,6 +30,12 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 
+logger = logging.getLogger(__name__)
+
+# SGLANG_AMD_MONO_K31_SPARSE_PARTIAL=1: at DCP8, the sparse attention of verify steps of up to 42 rows
+# as one launch (kimi_k3/gfx950/attention/sparse_partial.py). Off until it is served.
+SPARSE_PARTIAL = os.environ.get("SGLANG_AMD_MONO_K31_SPARSE_PARTIAL", "0") == "1"
+
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
         "Feature",
@@ -35,6 +44,7 @@ SGLANG_READS = {
     ),
     "srt/environ.py": ("envs", "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"),
     "srt/models/kimi_k3.py": ("KimiK31ForConditionalGeneration",),
+    "srt/runtime_context.py": ("get_parallel", '"attn_dcp_size"'),
 }
 
 
@@ -107,7 +117,32 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
-    return k3._build(model, hf_config, ctx, use_wide=True)
+    built = k3._build(model, hf_config, ctx, use_wide=True)
+    if SPARSE_PARTIAL:
+        _install_sparse_partial(model, built.runner, ctx.widths)
+    return built
+
+
+def _install_sparse_partial(model, runner, widths) -> None:
+    """The one-launch sparse attention on every DSA layer, whichever backbone runs the step; or a
+    warning, and SGLang's launches."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial_host as host
+
+    attentions = [
+        layer.self_attn
+        for layer in k3._backbone(model).layers
+        if not k1_mod._is_kda_layer(layer)
+    ]
+    why = host.refusal(attentions, get_parallel().attn_dcp_size)
+    if why is not None:
+        logger.warning("monokernel: no one-launch DCP sparse attention: %s", why)
+        return
+    host.SparsePartial(runner, host.served_widths(widths, wide.tokens())).install(
+        attentions
+    )
 
 
 SPEC = msgspec.structs.replace(

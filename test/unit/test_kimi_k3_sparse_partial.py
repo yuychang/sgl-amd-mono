@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The one-launch DCP8 sparse attention on CPU: who has which heads and keys, and where the partials lie."""
+"""The one-launch DCP8 sparse attention on CPU: who has which heads and keys, where the partials lie, and
+which steps its host side takes."""
+
+import inspect
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("flydsl")
+
+import torch  # noqa: E402
 
 from sgl_amd_mono.common.plan import BLOCKS, WAVES  # noqa: E402
 from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial as sp  # noqa: E402
@@ -70,3 +76,70 @@ def test_every_width_shares_one_buffer_and_the_counters_lie_behind_it():
 def test_a_share_takes_the_passes_the_docstring_says(rows):
     key = sp.SparsePartialBuild(rows=rows)
     assert -(-300 // key.pass_keys) == (1 if rows <= 24 else 2)
+
+
+# ---------------------------------------------------------------- the host side
+@pytest.fixture
+def host(monkeypatch):
+    from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial_host as host
+
+    memory = SimpleNamespace(bytes=torch.ones(16, dtype=torch.uint8))
+    monkeypatch.setattr(host, "PeerBuffer", lambda *a, **kw: memory)
+    monkeypatch.setattr(host.sp, "sparse_partial_launch", lambda key, **kw: launched.append((key.rows, kw)))
+    launched, host.memory = [], memory
+    host.launched = launched
+    return host
+
+
+RUNNER = SimpleNamespace(rank=0, device=torch.device("cpu"), fault_site=0, fault_after=0, epoch="the guard's words")
+
+
+def step(rows, **changed):
+    given = dict(
+        q_nope=torch.zeros(rows, sp.HEADS, sp.LAT, dtype=torch.bfloat16), q_rope=torch.zeros(rows, sp.HEADS, sp.ROPE, dtype=torch.bfloat16),
+        kv=torch.zeros(4, 1, sp.KV_BYTES, dtype=torch.uint8), slots=torch.zeros(rows, sp.TOPK, dtype=torch.int32),
+        lens=torch.zeros(rows, dtype=torch.int32), sm_scale=1.0,
+    )  # fmt: skip
+    return {**given, **changed}
+
+
+def test_only_widths_built_at_load_are_taken(host):
+    """A build inside a graph capture aborts the process, and 48 rows and up are SGLang's."""
+    widths = host.served_widths((1, 2, 6, 7, 8, 16, 24, 32, 40, 48, 64), 8)
+    assert widths == (8, 16, 24, 32, 40) and host.served_widths((6, 8, 36, 42, 48), 6) == (6, 36, 42)
+    part = host.SparsePartial(RUNNER, widths)
+    assert [rows for rows, _ in host.launched] == list(widths) and not host.memory.bytes.any()
+    host.launched.clear()
+    assert all(part.attend(**step(rows)) is None for rows in (6, 12, 42, 48, 64)) and not host.launched
+    o, lse = part.attend(**step(16))
+    assert (o.shape, o.dtype, lse.shape, lse.dtype) == ((16, 96, 512), torch.bfloat16, (16, 96), torch.float32)
+    assert [rows for rows, _ in host.launched] == [16]
+
+
+def test_another_kv_or_slot_layout_goes_back_to_sglang_and_says_so(host, caplog):
+    part = host.SparsePartial(RUNNER, (8,))
+    host.launched.clear()
+    for changed in (
+        dict(kv=torch.zeros(4, 1, 576, dtype=torch.bfloat16)), dict(slots=torch.zeros(8, 512, dtype=torch.int32)),
+        dict(q_nope=torch.zeros(8, 12, sp.LAT, dtype=torch.bfloat16)),
+    ):  # fmt: skip
+        assert part.attend(**step(8, **changed)) is None
+    assert not host.launched and caplog.text.count("SGLang's sparse attention runs at 8 rows") == 1
+
+
+def test_the_hook_is_on_the_module_that_a_dcp_decode_step_calls(host):
+    """Under DCP the verify step calls ``attn_mqa_for_dcp_decode``; on ``attn_mqa`` the hook would never run."""
+    from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla_rocm
+
+    attn = SimpleNamespace(attn_mqa=SimpleNamespace(), attn_mqa_for_dcp_decode=SimpleNamespace())
+    part = host.SparsePartial(RUNNER, (8,))
+    part.install([attn])
+    assert vars(attn.attn_mqa_for_dcp_decode) == {host.HOOK: part.attend} and not vars(attn.attn_mqa)
+    assert "self.attn_mqa_for_dcp_decode(" in inspect.getsource(forward_mla_rocm)
+
+
+def test_the_refusals(host, monkeypatch):
+    assert host.refusal([object()], 8) is None
+    assert "DCP size 4" in host.refusal([object()], 4) and "no DSA layer" in host.refusal([], 8)
+    monkeypatch.setattr(host.inspect, "getsource", lambda f: "")
+    assert "takes no plugin attention" in host.refusal([object()], 8)
