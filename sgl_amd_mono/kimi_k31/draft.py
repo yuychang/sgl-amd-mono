@@ -59,6 +59,8 @@ from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.kimi_k31.gfx950 import draft_post_mlp as dpm
+from sgl_amd_mono.kimi_k31.opt import OPT_POLL_FENCE
+from sgl_amd_mono.kimi_k31.wide import _layer_opt
 
 logger = logging.getLogger(__name__)
 
@@ -1244,6 +1246,7 @@ class DraftRunner:
                 layout_m=self.max_w,
                 fault_site=self.fault_site,
                 fault_after=self.fault_after,
+                poll_fence=bool(_layer_opt() & OPT_POLL_FENCE),
             )
         return self._kernels[rows]
 

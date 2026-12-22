@@ -260,6 +260,7 @@ def _push_band_flag(c, acc, m, n, m0, rb, n0, bn, ks, mode, sl, piece):
     # a partial tile's pieces past row m: no piece the owner reduces
     if (c["tid"] == 0) & (m0 < m):
         c["put"](c["fl_of"](owner), c["rank"] * BLOCKS + piece, fx.Int32(1))
+    coll.issued(c)
 
 
 @flyc.jit

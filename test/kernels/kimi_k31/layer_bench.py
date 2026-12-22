@@ -227,13 +227,51 @@ def arm_cfg(args, m, lay, opt):
     return cfg
 
 
-def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
+def tl_record(args, m, rank, scratch, pls, graphs, names, nl):
+    """``--timeline --arms``: ``--tl-reps`` replays of every stamped arm; every rank's ticks of the last
+    ``--step`` launches a replay -> K31_TL_DUMP_m<rows>.pt, int64 [arm, replay, rank, launch slot, CTA, point]."""
+    from sgl_amd_mono.common.plan import BLOCKS
+    from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+
+    out = []
+    for g, pla in zip(graphs, pls):
+        o, n = pla.scratch_offsets[0]["tl"], args.step * BLOCKS * lay.TL_POINTS * 8
+        recs = []
+        for _ in range(args.tl_reps):
+            g.replay()
+            torch.cuda.synchronize()
+            recs.append(scratch[o : o + n].clone())
+            dist.barrier()
+        t = torch.stack(recs)
+        every = [torch.empty_like(t) for _ in range(TP)] if rank == 0 else None
+        dist.gather(t, every)
+        if rank == 0:
+            t = torch.stack(every, 1).cpu().contiguous().view(torch.int64)
+            out.append(t.view(args.tl_reps, TP, args.step, BLOCKS, lay.TL_POINTS))
+    if rank == 0:
+        torch.save(
+            dict(
+                ticks=torch.stack(out),
+                arms=names,
+                points=lay.MARKS + lay.mf.FINE_MARKS,
+                rows=m,
+                args=vars(args),
+            ),
+            f"{os.environ['K31_TL_DUMP']}_m{m}.pt",
+        )
+
+
+def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs, scratch):
     """--arms: the ``opt`` words as arms of one process, on the same buffers: ``--passes`` timings an arm,
     the arms interleaved (us a launch, mean over ranks). Every arm's outputs (``outs``) are compared with the
     first arm's bit for bit: meaningful with ``--det`` (else the split-K merges differ from run to run)."""
     opts = [int(v) for v in args.arms.split(",")]
-    graphs, snaps = [], []
-    for o in opts:
+    graphs, snaps, pls = [], [], []
+    # a timeline run times every arm without stamps too: what the stamps cost
+    kinds = [False, build["timeline"]] if args.timeline else [False]
+    opts = [o for o in opts for _ in kinds]
+    for j, o in enumerate(opts):
+        build = {**build, "timeline": kinds[j % len(kinds)]}
         la, pla = lay.kda_layer(
             m, arm_cfg(args, m, lay, o), L=args.L, nf=nf, **build, opt=o
         )
@@ -241,7 +279,7 @@ def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
             # the launches read one bank here (run()), as a step's do: ``build``'s launch fills the cache, the
             # timed one is a later launch of the step (--gc a,m: the snapshots cached before its two seams;
             # default all of them)
-            one(0, launch=la)
+            one(0, launch=la, opt=o)
             torch.cuda.synchronize()
             dist.barrier()
             gc = (
@@ -260,13 +298,14 @@ def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
         # an arm with other tiles lays the shared buffers out its own way, inside the same halves
         assert pla.peer_offsets[1] <= build["half_bytes"], o
 
-        def fn(i, la=la):
-            one(i, launch=la)
+        def fn(i, la=la, o=o):
+            one(i, launch=la, opt=o)
 
         for i in range(nl):
             fn(i)
         torch.cuda.synchronize()
         graphs.append(graph_us(fn, nl)[0])
+        pls.append(pla)
         torch.cuda.synchronize()
         dist.barrier()
         snaps.append({k: v.clone() for k, v in outs.items()})
@@ -301,12 +340,14 @@ def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
     if rank == 0:
         for a, o in enumerate(opts):
             print(
-                f"arms m {m:3d} opt {o:3d}: "
+                f"arms m {m:3d} opt {o:3d}{' stamped' if kinds[a % len(kinds)] else ''}: "
                 + " ".join(f"{v:6.1f}" for v in mean[a].tolist())
                 + f"  median {mean[a].median():6.1f}"
                 + f"  bytes differing from arm 0 (all ranks, {len(outs)} outputs): {int(diff[a])}",
                 flush=True,
             )
+    if args.timeline and os.environ.get("K31_TL_DUMP"):
+        tl_record(args, m, rank, scratch, pls[1::2], graphs[1::2], opts[1::2], nl)
     return not args.det or int(diff.sum()) == 0
 
 
@@ -370,6 +411,7 @@ def run(args, m, rank, dev, cpu):
             tl_slots,
             any_gc,
             lay.tail_groups(m, c, nf, args.sort, o),
+            lay.head_split(m, L, o),
         )[0]
         for c, o in zip(arm_cfgs, [args.opt] + arm_opts)
     ]
@@ -444,6 +486,9 @@ def run(args, m, rank, dev, cpu):
     conv0 = (torch.randn(m, dim, state_len, generator=gk, device=dev) * 0.5).to(BF)
     conv = conv0.unsqueeze(0).repeat(nl, 1, 1, 1)
     rstate = torch.randn(m, k1.NH, k1.HD, k1.HD, generator=gk, device=dev) * 0.05
+    # --wsets: a launch's own committed state and f_b rows too, cold as a layer's are in serving
+    rstates = [rstate.clone() if args.wsets > 1 else rstate for _ in range(nl)]
+    w_fbs = [w_fb.clone() if args.wsets > 1 else w_fb for _ in range(nl)]
     ring = (
         torch.zeros(m, k1.NH, 16, k1.HD, dtype=BF, device=dev),
         torch.zeros(m, k1.NH, 16, k1.HD, dtype=BF, device=dev),
@@ -456,13 +501,13 @@ def run(args, m, rank, dev, cpu):
         [
             pa.kda_table(
                 dev,
-                w_fb=w_fb,
+                w_fb=w_fbs[i],
                 conv_w=conv_w,
                 conv_state=conv[i],
                 a_log=a_log,
                 dt_bias=dt_bias,
                 on_w=on_w,
-                rstate=rstate,
+                rstate=rstates[i],
                 st_idx=st_idx,
                 num_acc=num_acc,
                 core_out=core[i],
@@ -636,10 +681,21 @@ def run(args, m, rank, dev, cpu):
         for _ in range(args.wsets - 1)
     ]
 
-    def one(i, sb=None, launch=launch):
+    # OPT_IP_REG launches read in_proj from its tiled copy (as many as the row-major ones)
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    reg = {
+        o: lay.in_proj_tiled(m, L, c.inp, wfmt.BF16, o)
+        for o, c in zip([args.opt] + arm_opts, arm_cfgs)
+    }
+    tiled = [wfmt.tile_bf16(w[1]) for w in wsets] if any(reg.values()) else []
+
+    def one(i, sb=None, launch=launch, opt=args.opt):
         if i % step == 0:
             epoch[0].add_(1)
         w_up_r, w_ip, wo, wf_dev, w_sd = wsets[i % len(wsets)]
+        if reg[opt]:
+            w_ip = tiled[i % len(wsets)]
         launch(
             cur["lat_p"][i].data_ptr(),
             cur["sh_p"][i].data_ptr(),
@@ -870,7 +926,9 @@ def run(args, m, rank, dev, cpu):
         if any_gc:
             # one bank for every launch, as in a step (a row's Gram cache holds one bank's entries)
             cur["bank"].copy_(cur["bank"][:1].expand_as(cur["bank"]).clone())
-        ok &= arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs)
+        ok &= arms(
+            args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs, scratch
+        )
     torch.cuda.synchronize()
     dist.barrier()
     peers.close()
@@ -962,6 +1020,9 @@ def main():
         "--arms", default="", help="opt words timed against each other, e.g. 0,3"
     )
     p.add_argument("--passes", type=int, default=6, help="timings an arm (--arms)")
+    p.add_argument(
+        "--tl-reps", type=int, default=16, help="replays recorded (--timeline --arms)"
+    )
     p.add_argument(
         "--gc",
         default="",

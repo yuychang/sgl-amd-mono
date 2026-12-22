@@ -49,6 +49,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
     OPT_PAD_SKIP,
+    OPT_POLL_FENCE,
     OPT_ROUTER_TILES,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
@@ -304,6 +305,7 @@ def dsa_post(
         | (mf.groups_bit(m) if tail_grp else 0)
         | (OPT_PAD_SKIP if ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
+        | (opt & OPT_POLL_FENCE)
     )
     wrow_f = None
     if front_rows is not None:
@@ -500,6 +502,7 @@ def dsa_post(
             cf = coll.region_context(
                 peers, rank, epoch, slot_i, tail_offs, half, tid, bid, launches
             )
+            co["fence"] = cf["fence"] = bool(opt & OPT_POLL_FENCE)
 
             def sr(a, region):
                 return sreg(a.scratch, soffs[region], region)

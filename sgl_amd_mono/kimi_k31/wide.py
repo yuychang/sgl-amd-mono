@@ -29,6 +29,8 @@ import os
 
 import torch
 
+from sgl_amd_mono.kimi_k31.opt import OPT_BANK_ROW
+
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_spec", "get_parallel"),
@@ -694,10 +696,26 @@ class _Layer:
         self.eps = layer.input_layernorm.variance_epsilon
         self.onorm_eps = float(attn.o_norm.eps)
         self.mamba_idx = None
+        self.w_ip_tiled = None  # ``Wide._tile_in_proj``
         mods = (layer, backbone.layers[i - 1]) if self.t1 else (layer,)
         self.shared = {
             t.untyped_storage().data_ptr() for mod in mods for t in mod.parameters()
         }
+
+
+def _tiled_in_proj(attn, w_ip):
+    """The layer's bf16 in_proj in MFMA operand tiles (``wfmt.tile_bf16``), one copy a layer: Kimi-K3's K1 reads the
+    same one when its own switch (``SGLANG_AMD_MONO_K3_TILED``) is on, else this makes it (~90 MB)."""
+    from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    copy = getattr(attn, "_sgl_amd_mono_k1_tiled", None)
+    if copy is None:
+        ops = k1_mod._in_proj_operands(attn)
+        copy = (wfmt.BF16_TILED, wfmt.tile_bf16(w_ip), *ops[2:])
+        attn._sgl_amd_mono_k1_tiled = copy
+    assert copy[0] == wfmt.BF16_TILED and copy[1].shape == w_ip.shape
+    return copy[1]
 
 
 def _front_weight(moe, rank):
@@ -1032,6 +1050,7 @@ class Wide:
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
         self._size(L, max_rows)
+        self._tile_in_proj()
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         # long enough for a capture variant's first compile on one rank while the
@@ -1095,8 +1114,43 @@ class Wide:
             )
         )
 
+    def _split(self, b, L):
+        from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+
+        ring = self.ring and not self.state_bf16
+        return lay.head_split(b, L, _layer_opt()) if ring else 1
+
+    def _reads_tiled(self, pk, b) -> bool:
+        from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+
+        return lay.in_proj_tiled(
+            b, self.L, self._cfg(b).inp, pk.ip_fmt, _layer_opt()
+        )
+
+    def _tile_in_proj(self) -> None:
+        """At build: the tiled in_proj copy of every layer that some bucket's launch reads (``OPT_IP_REG``)."""
+        a0 = torch.cuda.memory_allocated()
+        n = 0
+        for pk in self.layers.values():
+            if any(self._reads_tiled(pk, b) for b in self.buckets):
+                pk.w_ip_tiled = _tiled_in_proj(pk.layer.self_attn, pk.w["w_ip"])
+                n += 1
+        if n:
+            made = (torch.cuda.memory_allocated() - a0) / 2**30
+            _say(
+                f"OPT_IP_REG: {n} layers' in_proj read from tiled copies in buckets "
+                f"{[b for b in self.buckets if any(self._reads_tiled(pk, b) for pk in self.layers.values())]}, "
+                f"{made:.2f} GiB made here (0: Kimi-K3's K1 had made them)"
+            )
+
+    def _in_proj(self, pk, b):
+        """The in_proj weight bucket b's launch reads: SGLang's, or the tiled copy."""
+        return pk.w_ip_tiled if self._reads_tiled(pk, b) else pk.w["w_ip"]
+
     def _variant(self, pk, *, captures, capture_stream):
         cap = capture_stream if (pk.i - 1) in captures else False
+        if pk.write and not cap and _layer_opt() & OPT_BANK_ROW:
+            cap = "prefix"
         return dict(
             nvb_a=pk.nvb,
             nvb_m=pk.nvb + int(pk.write),
@@ -1138,6 +1192,7 @@ class Wide:
                     tail_groups=lay.tail_groups(
                         b, cfg, NF, _launch_sort(b), _layer_opt()
                     ),
+                    split=self._split(b, L),
                 )[0]
                 half, scratch = (
                     max(half, pl.peer_offsets[1]),
@@ -1302,7 +1357,7 @@ class Wide:
             bufs["bank"].data_ptr(),
             w["cw_a"].data_ptr(),
             w["w_in"].data_ptr(),
-            w["w_ip"].data_ptr(),
+            self._in_proj(pk, b).data_ptr(),
             bufs["ip_buf"].data_ptr(),
             bufs["acc_u"].data_ptr(),
             tab.data_ptr(),
@@ -2018,11 +2073,17 @@ class Wide:
                 )
                 if n == 0:
                     entry_prefix = None
-                if v["capture"]:
+                if (li - 1) in captures:
                     aux.append(bufs["cap"][:rows].clone())
                 if pk.write:
+                    # the row the launch wrote is the prefix its capture gathered
+                    gathered = (
+                        v["capture"] == "prefix" and _layer_opt() & OPT_BANK_ROW
+                    )
                     res.write(
-                        tensor_model_parallel_all_gather(
+                        bufs["cap"][:rows]
+                        if gathered
+                        else tensor_model_parallel_all_gather(
                             bufs["bank"][:rows, pk.nvb].contiguous(), dim=-1
                         )
                     )

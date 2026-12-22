@@ -190,6 +190,12 @@ def tag_collective(c, kind, x, y, m, h):
 # Unit: 16 B (8 bf16) a thread; CTA b owns units [b C, (b + 1) C) of a slice.
 
 
+def issued(c):
+    """OPT_POLL_FENCE: the CTA's waves meet, so every hand-off store before this is issued before a poll after it."""
+    if c.get("fence"):
+        gpu.barrier()
+
+
 @flyc.jit
 def put_each_peer(c, puts):
     """``puts``: [(region, i, v)]; lane 0 of wave p puts each to rank p's region (p < TP).

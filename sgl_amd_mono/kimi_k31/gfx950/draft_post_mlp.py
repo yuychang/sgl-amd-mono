@@ -248,6 +248,7 @@ def _rs_add_piece(c, piece, m, rb, bn, res_in, res_stride, res_out, pdone, res_c
     gpu.barrier()
     if tid == 0:
         c["put"](pdone, piece, fx.Int32(1))
+    coll.issued(c)
 
 
 @flyc.jit
@@ -322,6 +323,7 @@ def _rmsnorm_ag_row(c, row, m, rb, ct, res_slice, w_norm, eps, pdone, red):
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     coll.put_each_peer(c, [("agf", rank * m + row, fx.Int32(1))])
+    coll.issued(c)
 
 
 @flyc.jit
@@ -415,6 +417,7 @@ def _silu_mul_band(c, task, m, rb_s, bm_gu, ks_gu, gu_part, gu_done, act, act_do
     gpu.barrier()
     if tid == 0:
         c["put"](act_done, band_s * SILU_TILES_N + nb_i, fx.Int32(1))
+    coll.issued(c)
 
 
 def build_draft_post_mlp(
@@ -425,10 +428,12 @@ def build_draft_post_mlp(
     layout_m: int = 0,
     fault_site: int = 0,
     fault_after: int = 0,
+    poll_fence: bool = False,
 ):
-    """Build ``draft_post_mlp`` for ``m`` rows; returns ``(launch, plan)``."""
+    """Build ``draft_post_mlp`` for ``m`` rows; returns ``(launch, plan)``. ``poll_fence``: ``opt.OPT_POLL_FENCE``."""
     layout_m = _validate_layout_m(m, layout_m)
-    key = (m, launches, float(eps), layout_m, fault_site, fault_after)
+    poll_fence = bool(poll_fence)
+    key = (m, launches, float(eps), layout_m, fault_site, fault_after, poll_fence)
     if key in _BUILDS:
         return _BUILDS[key]
     keyed = key_tuple(
@@ -439,6 +444,7 @@ def build_draft_post_mlp(
             "layout_m": layout_m,
             "fault_site": fault_site,
             "fault_after": fault_after,
+            "poll_fence": poll_fence,
         },
         SOURCES,
     )
@@ -507,7 +513,9 @@ def build_draft_post_mlp(
         slot: fx.Array[fx.Int32, 4, 16]
         red: fx.Array[fx.Float32, WAVES + 1, 16]
 
-    name = f"k31_draft_post_mlp_m{m}_c{layout_m}_l{launches}"
+    name = f"k31_draft_post_mlp_m{m}_c{layout_m}_l{launches}" + (
+        "_pf" if poll_fence else ""
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def draft_post_mlp_kernel(
@@ -554,6 +562,7 @@ def build_draft_post_mlp(
             c2 = coll.region_context(
                 peers, rank, epoch, slot_i, offs2, half, tid, bid, launches
             )
+            c1["fence"] = c2["fence"] = poll_fence
 
             acc_o = scratch + fx.Int64(soffs["acc_o"])
             res1 = scratch + fx.Int64(soffs["res1"])
@@ -666,6 +675,7 @@ def build_draft_post_mlp(
                 gpu.barrier()
                 if tid == 0:
                     c1["put"](gu_done, tile * ggu.ks + sk, fx.Int32(1))
+                coll.issued(c1)
 
             # Stage 5: silu_red -> act [m, I] + act_done
             for task in range(bid, n_sr, BLOCKS):

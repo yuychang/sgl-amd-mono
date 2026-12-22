@@ -71,6 +71,30 @@ FINE_MARKS = (
     "d marks",
     "k keys",
     "k lists",
+    # inside the launch's own stages: a tile's x in ("x"), its K loop and merge out ("mma"), its last K slice in
+    # ("arr"); a seam row's pieces in ("in"), its scalar round done ("sum"); a head's first inputs, all inputs and
+    # outputs done; an o_proj tile's heads in; an RS piece's flags in. A CTA's last task of the stage.
+    "l in",
+    "up x",
+    "up mma",
+    "up arr",
+    "as in",
+    "as sum",
+    "ip x",
+    "ip mma",
+    "ip arr",
+    "kd conv",
+    "kd gate",
+    "kd rec",
+    "op core",
+    "op mma",
+    "op arr",
+    "rs in",
+    "ms in",
+    "ms sum",
+    "fr x",
+    "fr mma",
+    "fr arr",
 )
 
 
@@ -296,6 +320,7 @@ def finish_front(
         coll.put_each_peer(c, [("fgf", (rank * nbf + band) * ntg + t, fx.Int32(1))])
     if (n0 + bn > S0) & (tid == 0) & (r0 < m):
         c["put"](smark, band * tnf + t, fx.Int32(1))
+    coll.issued(c)
 
 
 def _ld_sys(r, i):
@@ -775,6 +800,7 @@ def route_group(
     gpu.barrier()
     if (g == 0) & (tid == 0):
         c["put"](emark, 0, fx.Int32(1))
+    coll.issued(c)
     bs, pk0 = _topk_pre(lane, bias)
     # 1. a top-k wave: the counts zeroed, its row's router tiles in from every rank; a copy wave: every gathered tile
     if is_k & (lane == 0):
@@ -878,6 +904,7 @@ def route_group(
         if lane == 0:
             c["put"](rmark, row, fx.Int32(1))
         _fine(c, "r drain")
+    coll.issued(c)
     # 4. every row's counts in
     if tid < m:
         c["poll"]([(rmark, tid, 1)])
@@ -988,6 +1015,7 @@ def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark, t0=None):
     gpu.barrier()
     if tid == 0:
         c["put"](hmark, row, fx.Int32(1))
+    coll.issued(c)
 
 
 @flyc.jit

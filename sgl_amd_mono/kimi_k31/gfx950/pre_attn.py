@@ -53,6 +53,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import attnres_row, red_words, scalars
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import _arrive_all, dev_emit
+from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit, f32_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
 from sgl_amd_mono.kimi_k31.plan import Plan
@@ -276,6 +277,7 @@ def _finish_proj(c, out, m, nin, r0, rb, n0, bn, ks, proj):
                     (row * nin + col) // 2,
                     cache_modifier=CM_DEV,
                 )
+    coll.issued(c)
 
 
 @flyc.jit
@@ -382,6 +384,7 @@ def _push_all(c, bid, m, lat_p, sh_p):
         # exist past THREADS / 64 tasks (m > 256 rows), and its row's flag was never set
         if (tid == 64 * (r % waves) + r // waves) & live:
             c["put"](c["rsf_of"](j), rank * m + row, fx.Int32(1))
+    coll.issued(c)
 
 
 def _sum8(c, region, base, stride):
@@ -416,6 +419,7 @@ def _lred(c, row, m, shs, wn=None):
     if tid < TP:
         c["poll"]([(c["rsf_own"], tid * m + row, 1)])
     gpu.barrier()
+    _fine(c, "l in")
     if tid < 64:
         live = tid < LSL // 8
         q = fx.min(tid, LSL // 8 - 1)
@@ -470,6 +474,7 @@ def _lred(c, row, m, shs, wn=None):
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     coll.put_each_peer(c, [("lagf", rank * m + row, fx.Int32(1))])
+    coll.issued(c)
 
 
 @flyc.jit
@@ -577,6 +582,7 @@ def _finish(
     # a partial tile's pieces past row m: no piece of the region (the index would land past it)
     if (tid == 0) & (r0 < m):
         c["put"](pdone, piece, fx.Int32(1))
+    coll.issued(c)
 
 
 @flyc.jit
@@ -606,6 +612,7 @@ def _seam(
         if tid < ct:
             c["poll"]([(pdone, (row // rb) * ct + tid, 1)])
         gpu.barrier()
+        _fine(c, "as in")
     rank = c["rank"]
     ags = [c["ag_of"](p) for p in range(TP)]
 
@@ -670,6 +677,7 @@ def _seam(
         [("agf", rank * m + row, fx.Int32(1))]
         + ([("capf", rank * m + row, fx.Int32(1))] if cap_mode is not None else []),
     )
+    coll.issued(c)
 
 
 @flyc.jit

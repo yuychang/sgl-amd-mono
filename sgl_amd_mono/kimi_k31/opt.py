@@ -48,6 +48,22 @@ OPT_FRONT_COLS_SMALL = 4096
 # K loop is shorter (a 60-row router GEMM alone: 9.9 us on 64 x 96 tiles, 6.2 on 64 x 32): the picks start earlier
 OPT_ROUTER_TILES = 8192
 
+# in_proj's weights read from Kimi-K3's tiled copy into registers while its CTAs wait for x (``stages.ip_reg``): buckets
+# of up to 32 rows; the launch's ``w_ip`` is then the tiled copy. Same MFMAs in the same order
+OPT_IP_REG = 1 << 20
+# a KDA head's recurrence split over two / four CTAs by state rows (``stages.kda_wide.kda_part``), where every part has a
+# CTA: up to 10 / 5 requests. Same sums in the same order
+OPT_HEAD_SPLIT2 = 1 << 21
+OPT_HEAD_SPLIT4 = 1 << 22
+
+# a block-write launch also gathers the bank row it writes (the raw prefix, as DSpark's "prefix" capture of the layer
+# before it does) and SGLang's bank takes that copy: no all-gather after the launch (wide.py only)
+OPT_BANK_ROW = 1 << 23
+# a CTA's hand-off stores are all issued before one of its waves polls again (``stages.coll.issued``): a polling wave can
+# keep the others of its CTA from issuing, and the poll may need what they store (kda_layer, dsa_post and
+# draft_post_mlp)
+OPT_POLL_FENCE = 1 << 24
+
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
 WIDE_OPT = (
@@ -64,4 +80,8 @@ WIDE_OPT = (
     | OPT_TAIL_GROUPS_SMALL
     | OPT_FRONT_COLS_SMALL
     | OPT_ROUTER_TILES
+)
+# measured on the replay bench only: off until a served run has them (a server takes them through the variable)
+OFF_OPT = (
+    OPT_IP_REG | OPT_HEAD_SPLIT2 | OPT_HEAD_SPLIT4 | OPT_BANK_ROW | OPT_POLL_FENCE
 )
