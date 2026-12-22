@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The one-launch sparse attention's hand-off regions and CTA roles (kimi_k3/gfx950/attention/sparse_core.py)."""
 
+from types import SimpleNamespace
+
 import numpy as np
+import torch
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_core as sc
 
@@ -41,3 +44,47 @@ def test_the_absorb_tasks_run_on_ctas_that_do_not_merge():
     assert sc.MERGES + sc.UV_TASKS <= BLOCKS
     assert sc.UV_TASKS * sc.UV_ROWS == sc.HEADS * sc.VDIM
     assert sc.scratch_bytes() == (sc.PART_QUADS + sc.X_QUADS) * 16
+
+
+def _layer(**changed):
+    w = torch.zeros(sc.HEADS, sc.VDIM, sc.LAT, dtype=torch.bfloat16).transpose(1, 2)
+    attn = dict(
+        num_local_heads=sc.HEADS, kv_lora_rank=sc.LAT, qk_rope_head_dim=sc.ROPE, v_head_dim=sc.VDIM,
+        use_output_gate=True, w_vc=w, w_scale=1.0,
+        o_proj=SimpleNamespace(weight=torch.zeros(1, dtype=torch.bfloat16)),
+    )  # fmt: skip
+    return SimpleNamespace(self_attn=SimpleNamespace(**{**attn, **changed}))
+
+
+def test_only_the_weights_the_kernel_multiplies_are_taken(monkeypatch):
+    """w_vc in the other memory order, or scaled, has the right shape and dtype: the launch
+    would read it and return wrong numbers, not an error."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_core_host as host
+
+    monkeypatch.setattr(host.inspect, "getsource", lambda module: f'"{host.HOOK}"')
+    ok = _layer()
+    assert host.refusal([ok]) is None
+    assert "K unit-stride" in host.refusal(
+        [ok, _layer(w_vc=ok.self_attn.w_vc.contiguous())]
+    )
+    assert "K unit-stride" in host.refusal([_layer(w_scale=0.5)])
+    fp8 = SimpleNamespace(weight=torch.zeros(1, dtype=torch.uint8))
+    assert "o_proj" in host.refusal([_layer(o_proj=fp8)])
+    monkeypatch.setattr(host.inspect, "getsource", lambda module: "")
+    assert "no plugin attention" in host.refusal([ok])
+
+
+def test_other_shapes_go_back_to_sglang():
+    from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_core_host as host
+
+    core = object.__new__(host.SparseCore)  # no build: a launch would raise
+    attend = core.attention_of(3, None, None)
+    q = torch.zeros(sc.ROWS, sc.HEADS, sc.LAT)
+    slots = torch.zeros(sc.ROWS, sc.TOPK, dtype=torch.int32)
+    fp8 = torch.zeros(4, 1, sc.KV_BYTES, dtype=torch.uint8)
+    for got in (
+        attend(q_nope=q[:1], q_rope=None, kv=fp8, slots=slots[:1]),
+        attend(q_nope=q, q_rope=None, kv=fp8, slots=slots[:, :512]),
+        attend(q_nope=q, q_rope=None, kv=torch.zeros(4, 1, 576).bfloat16(), slots=slots),
+    ):
+        assert got is None
