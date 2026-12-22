@@ -64,6 +64,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_slice_blocks,
     stage_slice_prefix,
 )
+from sgl_amd_mono.kimi_k3.gfx950.stages.seams import SEAMS
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
     mark,
     stamp,
@@ -173,6 +174,12 @@ OPT_TABLE_FIRST = 1 << 29
 # an o_proj or shared-down task waits for the next one's weights before it pushes, not after: gfx9 counts
 # loads and stores together, so the later wait also held for the pushes' acknowledgements. The same bits
 OPT_SETTLE = 1 << 30
+# The seam with four CTAs a row (``stages.quarter_seam``), not 56 of 128 columns. Its 32 CTAs run no o_proj
+# task: the other 224 take two each. Not the same bits: fp32 sums in another order. The prefix is the same.
+OPT_QUARTERS = 1 << 31
+# o_proj's partials a row in one piece on every rank, not by 16 columns of every row. Needs OPT_QUARTERS.
+OPT_AR_ROWS = 1 << 32
+OPT_SEAMS = OPT_QUARTERS | OPT_AR_ROWS
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -334,12 +341,13 @@ def scratch_bytes(key: K2Build) -> int:
 def _oproj(c, gi):
     """o_proj tasks gi and gi + 200: both tasks' weights in flight at once (one
     memory latency, not two), then the MFMAs."""
-    ops = [k2a.o_loads(c, gi + O_N * j) for j in range(O_ROUNDS)]
+    n, rounds = c.get("o_place", (O_N, O_ROUNDS))
+    ops = [k2a.o_loads(c, gi + n * j) for j in range(rounds)]
     k2a.load_core(c)
     mark(c, 25)
     settle = c.get("settle", False)
-    for j in range_constexpr(O_ROUNDS):
-        k2a.stage_o(c, gi + O_N * j, ops[j], settle=settle and j == 0)
+    for j in range_constexpr(rounds):
+        k2a.stage_o(c, gi + n * j, ops[j], settle=settle and j == 0)
         if const_expr(j == 0):
             mark(c, 26)
 
@@ -349,14 +357,15 @@ def _oproj_ordered(c, gi):
     """``_oproj`` with the core rows' loads between the two tasks' (a wave's
     loads are served in issue order): the first task runs while the second's
     weights still arrive, not both tasks after both."""
+    n, rounds = c.get("o_place", (O_N, O_ROUNDS))
     ops = [k2a.o_loads(c, gi)]
     core = k2a.core_issue(c)
-    ops += [k2a.o_loads(c, gi + O_N * j) for j in range(1, O_ROUNDS)]
+    ops += [k2a.o_loads(c, gi + n * j) for j in range(1, rounds)]
     k2a.core_store(c, core)
     mark(c, 25)
     settle = c.get("settle", False)
-    for j in range_constexpr(O_ROUNDS):
-        k2a.stage_o(c, gi + O_N * j, ops[j], settle=settle and j == 0)
+    for j in range_constexpr(rounds):
+        k2a.stage_o(c, gi + n * j, ops[j], settle=settle and j == 0)
         if const_expr(j == 0):
             mark(c, 26)
 
@@ -443,6 +452,11 @@ def probe(c, red):
 _BUILDS: dict = {}
 
 
+def seam_of(opt):
+    """The seam these option bits name."""
+    return SEAMS["quarters" if opt & OPT_QUARTERS else "columns"]
+
+
 def build(key: K2Build):
     if key in _BUILDS:
         return _BUILDS[key]
@@ -512,6 +526,17 @@ def build(key: K2Build):
         + (f"_o{key.opt}" if key.opt else "")
         + (f"_w{key.ofmt}" if key.ofmt != k2a.O_BF16 else "")
     )
+    seam = seam_of(key.opt)
+    ctas, mlp, own_seam = seam.ctas, seam.mlp, bool(key.opt & OPT_QUARTERS)
+    assert own_seam or not key.opt & OPT_AR_ROWS
+    if own_seam:  # every o_proj task on the CTAs past the seam's
+        assert key.opt & OPT_SENT and key.opt & OPT_TAG_X and H0 + s <= ctas
+        o0, o_tail = ctas, 0
+        o_n = BLOCKS - o0
+        o_rounds = -(-OTASKS // o_n)
+        assert o_rounds * o_n == OTASKS and k2b.G_TASKS <= E0 - o0
+    else:
+        o0, o_n, o_rounds, o_tail = O0, O_N, O_ROUNDS, O_TAIL
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2(
@@ -641,7 +666,7 @@ def build(key: K2Build):
                     "kof": rl.kof.ptr,
                 },
                 "xbuf": scratch + fx.Int64(lay["xrow"][0]),
-                "xflags": NA,
+                "xflags": seam.flags,
                 "tl_on": key.timeline,
                 "tl_k2": key.timeline,
                 "tl_fine": key.timeline and key.probe,
@@ -690,6 +715,7 @@ def build(key: K2Build):
                 c["xt"] = sreg(scratch, tag_offset(), "xt")
             c["sent_ar"] = bool(key.opt & OPT_SENT)
             c["settle"] = bool(key.opt & OPT_SETTLE)
+            c["ar_rows"], c["o_place"] = bool(key.opt & OPT_AR_ROWS), (o_n, o_rounds)
             c["sent_latr"] = bool(key.opt & OPT_SENT_LATR)
             # the K1 that takes a deferred reduce reads tagged pairs
             c["sent_final"] = bool(key.opt & OPT_SENT_FINAL) and key.reduce
@@ -729,28 +755,31 @@ def build(key: K2Build):
             # o_proj first (every AttnRes CTA waits on the slowest partial; loads
             # retire in order), the early weights after: they land before x does
             if is_r:
-                stage_oproj(c, bid - O0)
+                stage_oproj(c, bid - o0)
                 stamp(on, tls, tid, 1)
                 rops = k2b.early_loads(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS)
                 k2b.early_compute(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS, rops)
             if is_l:
-                stage_oproj(c, bid - O0)
+                stage_oproj(c, bid - o0)
                 stamp(on, tls, tid, 1)
                 lops = k2b.early_loads(c, 3, lb // k2b.LQ_PARTS, lb % k2b.LQ_PARTS)
                 k2b.early_compute(c, 3, lb // k2b.LQ_PARTS, lb % k2b.LQ_PARTS, lops)
-            if (bid >= O0) & ~is_r & ~is_l:
-                stage_oproj(c, bid - O0)
+            if (bid >= o0) & ~is_r & ~is_l:
+                stage_oproj(c, bid - o0)
                 stamp(on, tls, tid, 1)
-                gi = bid - O0
+                gi = bid - o0
                 if gi < k2b.G_TASKS:
                     k2b.early_compute(c, 2, gi, 0, k2b.early_loads(c, 2, gi, 0))
             # ---- AttnRes: the reduced o_proj -> x; then route / SiTU
-            if bid < NA:
-                if bid < O_TAIL:
-                    stage_oproj_tail(c, bid)
-                stamp(on, tls, tid, 27)
+            if bid < ctas:
+                if const_expr(not own_seam):
+                    if bid < o_tail:
+                        stage_oproj_tail(c, bid)
+                    stamp(on, tls, tid, 27)
                 # PRELOAD: the slice's loads in flight across the o_proj poll
-                if const_expr(key.opt & OPT_SLICE_SPLIT):
+                if const_expr(own_seam):
+                    mlp(c, bid)
+                elif const_expr(key.opt & OPT_SLICE_SPLIT):
                     sld = slice_loads_split(c, bid)
                     k2a.stage_reduce_half(c, bid)
                     stage_slice_blocks(c, bid, sld)
@@ -762,22 +791,23 @@ def build(key: K2Build):
                     k2a.stage_reduce(c, bid)
                     stamp(on, tls, tid, 1)
                     stage_slice(c, bid, sld)
-                stamp(on, tls, tid, 2)
-                if bid < s:
-                    stage_gate(c, bid)
-                stamp(on, tls, tid, 8)
-                stage_mix(c, bid, sld)
-                if const_expr(key.opt & OPT_SENT):
-                    # the words stage_reduce took, off the path to x
-                    k2a.rearm_ar(c, bid)
-                stamp(on, tls, tid, 9)
-                stamp(on, tls, tid, 13)
+                if const_expr(not own_seam):
+                    stamp(on, tls, tid, 2)
+                    if bid < s:
+                        stage_gate(c, bid)
+                    stamp(on, tls, tid, 8)
+                    stage_mix(c, bid, sld)
+                    if const_expr(key.opt & OPT_SENT):
+                        # the words stage_reduce took, off the path to x
+                        k2a.rearm_ar(c, bid)
+                    stamp(on, tls, tid, 9)
+                    stamp(on, tls, tid, 13)
                 if bid < s:
                     (stage_route8 if key.opt & OPT_ROUTE8 else k2b.stage_route)(c, bid)
                 stamp(on, tls, tid, 10)
                 if (bid >= H0) & (bid < H0 + s):
                     k2b.stage_h(c, bid - H0)
-            if bid >= NA:
+            if bid >= ctas:
                 stamp(on, tls, tid, 2)
             # ---- the routed experts
             # the latent (ready ~10 us before the route) quantized first

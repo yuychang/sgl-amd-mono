@@ -366,7 +366,7 @@ def load_x_direct(c):
     """``load_x`` with the rows sent from memory straight into LDS: no registers, so a CTA whose
     registers are full of weights still has every load out at once."""
     s, tid, wave = c["S"], c["tid"], c["wave"]
-    if tid < NA:
+    if tid < c.get("x_flags", NA):
         c["poll"]([(c["xrdy"], tid, 1)])
     gpu.barrier()
     unit, row = HIDDEN // 8, (HIDDEN + LDS_PAD) // 8  # 16 B units of a row, and of its padded LDS row
@@ -432,31 +432,6 @@ def gemv_two(c, rg0):
     stamp(on, tls, tid, 5)
     gemv_put(c, rg0, [acc0, acc1])
     stamp(on, tls, tid, 6)
-
-
-@flyc.jit
-def load_x_direct(c):
-    """``load_x`` with the rows sent from memory straight into LDS: no registers, so a CTA whose
-    registers are full of weights still has every load out at once."""
-    s, tid, wave = c["S"], c["tid"], c["wave"]
-    if tid < c.get("x_flags", NA):
-        c["poll"]([(c["xrdy"], tid, 1)])
-    gpu.barrier()
-    unit, row = HIDDEN // 8, (HIDDEN + LDS_PAD) // 8  # 16 B units of a row, and of its padded LDS row
-    n = s * row
-    r_x = rsrc(c["xbuf"])
-    for i in range_constexpr((n + THREADS - 1) // THREADS):
-        # the padding units are loaded too (a clamped copy), and the last wave's idle lanes land in
-        # ``gacc``, which nothing has written yet
-        first = wave * 64 + THREADS * i
-        if first < n:
-            e = fx.min(tid + THREADS * i, n - 1)
-            t, u = e // row, fx.min(e % row, unit - 1)
-            rocdl.raw_ptr_buffer_load_lds(
-                r_x, (c["xl"] + first * 4).llvm_ptr, 16, (t * unit + u) * 16, fx.Int32(0), 0, CM_DEV
-            )
-    wait_vmem()
-    gpu.barrier()
 
 
 @flyc.jit

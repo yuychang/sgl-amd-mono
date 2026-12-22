@@ -57,17 +57,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     PROJ,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stages.route8 import stage_route8
-from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
-    rearm_final,
-    slice_loads,
-    slice_loads_split,
-    stage_gate,
-    stage_mix,
-    stage_reduce_final_half,
-    stage_slice,
-    stage_slice_blocks,
-    stage_slice_prefix,
-)
 from sgl_amd_mono.kimi_k3.gfx950.stamps import mark, stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
@@ -93,6 +82,8 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
     k1: kda.KdaPreBuild
     k2: k2.K2Build
     x_direct: bool = False  # the KDA tasks' CTAs take x from memory straight into LDS
+    # >= 0: no in_proj on the seam's CTAs, whose weights came only after it (``kda_run.KdaRunBuild.ahead``)
+    ahead: int = -1
 
 
 def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
@@ -104,7 +95,8 @@ def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
         and not (k1.delta or k1.debug or k1.init_committed)
         and k2_key.nblocks == k1.nblocks + int(k1.write_idx >= 0)
         and k2_key.reset == (k1.write_idx >= 0)
-        and k2_key.opt & ~(k2.OPT_ROUTE8 | k2.OPT_TABLE_FIRST | k2.OPT_SETTLE) == k2.K2_OPT
+        and k2_key.opt & ~(k2.OPT_ROUTE8 | k2.OPT_TABLE_FIRST | k2.OPT_SETTLE | k2.OPT_SEAMS) == k2.K2_OPT
+        and k2_key.opt & k2.OPT_SEAMS != k2.OPT_AR_ROWS
         and k2_key.ofmt == k2a.O_BF16
         and k2_key.fold
         and k2_key.reduce
@@ -196,80 +188,33 @@ def stage_oproj(c, bid):
             mark(c, 26)
 
 
-@flyc.jit
-def _column_attention(c, bid):
-    """K1's seam on the columns 128 bid .., from a stream already in memory."""
-    s, tid = c["S"], c["tid"]
-    on, tls = c["on"], c["tls"]
-    sld = slice_loads(c, bid)
-    stage_slice(c, bid, sld)
-    stamp(on, tls, tid, 1)
-    if bid < s:
-        stage_gate(c, bid)
-    stamp(on, tls, tid, 2)
-    stage_mix(c, bid, sld)
-    stamp(on, tls, tid, 3)
+def in_proj(c1, bid, ctas, ahead):
+    """in_proj's row groups on the CTAs without a KDA task of K1's own placement (``ahead`` < 0), or every
+    group on the CTAs past the seam's, two each, the first group and ``ahead`` chunks of the second read at once."""
+    if ahead < 0:
+        _in_proj_own(c1, bid)
+        return
+    rg0 = 2 * (bid - ctas)
+    holds = (bid >= ctas) & (rg0 < kda.GEMV_TASKS)
+    accs = _in_proj_ahead(c1, bid, rg0, holds, ahead)
+    c1["one"], c1["put_after"] = 0, (holds, rg0, accs)
 
 
 @flyc.jit
-def _column_attention_deferred(c, bid):
-    """The same, the stream still in pieces: the last layer's updated prefix in memory and its FINAL
-    partials in ``finals_own``. Their sum is stored back as the stream K2 reads."""
-    s, tid = c["S"], c["tid"]
-    on, tls = c["on"], c["tls"]
-    sld = slice_loads_split(c, bid)
-    stage_slice_blocks(c, bid, sld)
-    gpu.barrier()
-    stage_reduce_final_half(c, bid)
-    gpu.barrier()
-    stage_slice_prefix(c, bid, sld)
-    stamp(on, tls, tid, 1)
-    if bid < s:
-        stage_gate(c, bid)
-    stamp(on, tls, tid, 2)
-    stage_mix(c, bid, sld)
-    stamp(on, tls, tid, 3)
-    rearm_final(c, bid)
-    gpu.barrier()
+def _in_proj_own(c1, bid):
+    rg0 = KDA_TASKS + 2 * (bid - KDA_TASKS)
+    if (bid >= KDA_TASKS) & (rg0 < kda.GEMV_TASKS):
+        kda.gemv_two(c1, rg0)
 
 
 @flyc.jit
-def _column_mlp(c, bid):
-    """K2's seam on the columns 128 bid ..: o_proj's all-reduce -> the updated prefix, x, its flags."""
-    s, tid = c["S"], c["tid"]
-    on, tls = c["tl_on"], c["tls"]
-    stamp(on, tls, tid, 27)
-    sld2 = slice_loads_split(c, bid)
-    # the reduce is microseconds away: the block sources' partials go out first
-    stage_slice_blocks(c, bid, sld2)
-    gpu.barrier()
-    k2a.stage_reduce_half(c, bid)
-    gpu.barrier()
-    stamp(on, tls, tid, 1)
-    stage_slice_prefix(c, bid, sld2)
-    stamp(on, tls, tid, 2)
-    if bid < s:
-        stage_gate(c, bid)
-    stamp(on, tls, tid, 8)
-    stage_mix(c, bid, sld2)
-    k2a.rearm_ar(c, bid)
-    gpu.barrier()
-    stamp(on, tls, tid, 9)
-    stamp(on, tls, tid, 13)
-
-
-class ColumnSeam:
-    """A residual seam, as the launches use it: the CTAs 0 .. ``ctas`` own it and nothing else about
-    it shows. Each form leaves (a) the updated prefix stored, (b) the x rows in ``xbuf`` and, for the
-    MLP, as tagged pairs in ``xt``, (c) one XRDY flag from each of its first ``flags`` CTAs once its
-    x and prefix are drained, and (d) every store issued before the CTA's next poll. Here a CTA has 128
-    columns of every row; a seam with a row a CTA (21_clean_sheet) has the same four duties."""
-
-    ctas = NA
-    flags = NA
-    attention = staticmethod(_column_attention)
-    attention_deferred = staticmethod(_column_attention_deferred)
-    mlp = staticmethod(_column_mlp)
+def _in_proj_ahead(c1, bid, rg0, holds, ahead):
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+    if holds:
+        accs = kda.gemv_ahead(c1, rg0, ahead)
+    if holds & (bid >= KDA_TASKS):
+        kda.gemv_put(c1, rg0, accs)
+    return accs
 
 
 @flyc.jit
@@ -342,11 +287,11 @@ def k2_half(c, f, w_sd2):
     stamp(on, tls, tid, 6)
 
 
-def frame(key: KdaLayerBuild, defer=False, seam=ColumnSeam):
+def frame(key: KdaLayerBuild, defer=False, seam=None):
     """What a launch of these two builds needs at build time: the sizes, the LDS types and the
     stages' contexts. ``defer``: K1's seam may take the previous layer's FINAL partials."""
     k1, kk = key.k1, key.k2
-    s, L = k1.tokens, k1.qlen
+    s, L, seam = k1.tokens, k1.qlen, seam or k2.seam_of(kk.opt)
     ns1, ns2 = k1.nblocks + 1, kk.nblocks + 1
     lay1, lay2 = scratch_layout(), k2.scratch_layout(kk)
     play, half = k2.peer_layout(s), k2.peer_bytes(s) // 2
@@ -488,6 +433,7 @@ def frame(key: KdaLayerBuild, defer=False, seam=ColumnSeam):
             "sent_latr": True, "sent_final": True,
             "xt": sreg(scratch, k2.tag_offset(), "xt"),
             "core": sreg(scratch, lay1["core"][0], "core"), "settle": bool(kk.opt & k2.OPT_SETTLE),
+            "ar_rows": bool(kk.opt & k2.OPT_AR_ROWS),
         }  # fmt: skip
         lpar = fx.Int64(layer % 2) * k2.sent_half_bytes()
         for region, (roff, _) in k2.sent_layout().items():
@@ -533,6 +479,7 @@ def build(key: KdaLayerBuild):
         + ("_sf" if k1.split_fab else "")
         + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
         + ("_xd" if key.x_direct else "")
+        + (f"_a{key.ahead}" if key.ahead >= 0 else "")
     )
     def body(
         epoch: Int64, prefix_in: Int64, blocks: Int64, scratch: Int64, peers: Int64,
@@ -595,9 +542,7 @@ def build(key: KdaLayerBuild):
             )  # fmt: skip
             if bid < ctas:
                 attention(c1, bid)
-            rg0 = KDA_TASKS + 2 * (bid - KDA_TASKS)
-            if (bid >= KDA_TASKS) & (rg0 < kda.GEMV_TASKS):
-                kda.gemv_two(c1, rg0)
+            in_proj(c1, bid, ctas, key.ahead)
             kda.kda_tasks(c1, on, c1["tls"])
             # ---------------------------------------------------- K2
             a = ka(

@@ -39,16 +39,16 @@ from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
 from sgl_amd_mono.kimi_k3.gfx950 import kda_layer as one
 from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
 from sgl_amd_mono.kimi_k3.gfx950.attention import kda
-from sgl_amd_mono.kimi_k3.gfx950.kda_layer import K2_SLOT, KDA_TASKS, TL_POINTS, TP, ColumnSeam, KdaLayerBuild
+from sgl_amd_mono.kimi_k3.gfx950.kda_layer import K2_SLOT, TL_POINTS, TP, KdaLayerBuild
 from sgl_amd_mono.kimi_k3.gfx950.stages import moe as k2b
 from sgl_amd_mono.kimi_k3.gfx950.stages import oproj as k2a
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN, NA
+from sgl_amd_mono.kimi_k3.gfx950.stages.seams import SEAMS
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
 SOURCES = kernel_sources(__name__)
 MAX_LAYERS = 4
-SEAMS = {"columns": ColumnSeam}  # name -> the seam's owner (``kda_layer.ColumnSeam`` says what it owes)
 
 # a layer's operands in the table, 8 bytes each: pointers, then strides
 K1_PTRS = (
@@ -87,7 +87,8 @@ def supported(key: KdaRunBuild) -> bool:
     """Runs of one bank depth: no block-write layer among them yet."""
     return (
         one.supported(key.k1, key.k2) and key.k1.write_idx < 0 and 1 < key.layers <= MAX_LAYERS and key.seam in SEAMS
-        and key.ahead <= kda.PER_WAVE and 2 * (BLOCKS - SEAMS[key.seam].ctas) >= kda.GEMV_TASKS
+        and k2.seam_of(key.k2.opt) in (SEAMS["columns"], SEAMS[key.seam])
+        and (not key.hold or key.seam == "columns") and key.ahead <= kda.PER_WAVE and 2 * (BLOCKS - SEAMS[key.seam].ctas) >= kda.GEMV_TASKS
     )
 
 
@@ -159,19 +160,7 @@ def _layer(f, key, m, li):
     if const_expr(key.hold):
         if (li > 0) & (bid >= ctas):
             _stream_in(c1, bid)
-    if const_expr(key.ahead >= 0):
-        rg0 = 2 * (bid - ctas)
-        holds = (bid >= ctas) & (rg0 < kda.GEMV_TASKS)
-        accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
-        if holds:
-            accs = kda.gemv_ahead(c1, rg0, key.ahead)
-        if holds & (bid >= KDA_TASKS):
-            kda.gemv_put(c1, rg0, accs)
-        c1["one"], c1["put_after"] = 0, (holds, rg0, accs)
-    else:
-        rg0 = KDA_TASKS + 2 * (bid - KDA_TASKS)
-        if (bid >= KDA_TASKS) & (rg0 < kda.GEMV_TASKS):
-            kda.gemv_two(c1, rg0)
+    one.in_proj(c1, bid, ctas, key.ahead)
     kda.kda_tasks(c1, on, c1["tls"])
     # ---------------------------------------------------- K2
     a = operands(base, *K2_PTRS, "blocks", "blk_sm", "blk_sr")

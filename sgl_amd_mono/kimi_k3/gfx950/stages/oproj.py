@@ -252,6 +252,14 @@ def load_core(c):
     gpu.barrier()
 
 
+def ar_ix(c, src, col, t):
+    """The word of rank ``src``'s partial of token t's columns col, col + 1 in ARS: ``sent_ix``'s order,
+    or a whole row in one piece (``ar_rows``, which only a seam with rows to itself reads)."""
+    if c.get("ar_rows", False):
+        return (src * c["S"] + t) * (HIDDEN // 2) + col // 2
+    return sent_ix(src, col, t, c["S"], HIDDEN)
+
+
 @flyc.jit
 def stage_o(c, rg, ops, settle=False):
     """Rows 16 rg ..: GEMV -> bf16 partials -> every rank's AR region, this
@@ -297,7 +305,7 @@ def stage_o(c, rg, ops, settle=False):
         )
         v0, v1 = bf16_round(v0), bf16_round(v1)
         if const_expr(sent_ar):
-            si = sent_ix(c["rank"], rg * ROWS + 2 * rp, tt, s, HIDDEN)
+            si = ar_ix(c, c["rank"], rg * ROWS + 2 * rp, tt)
             word = sent_word(bf16_pair(v0, v1))
             for p in range_constexpr(TP):
                 put_sent(c["ars_peer"][p], si, word)
