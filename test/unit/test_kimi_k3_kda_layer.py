@@ -148,3 +148,14 @@ def test_the_forward_gives_a_layer_to_one_path(
     assert out == ("merged" if taken else "separate", "written")
     # finish() hands the conv window back for these layers; _core adds its own
     assert model._k1_engaged == ([1] if taken else [])
+
+
+def test_the_direct_x_load_is_a_build_of_its_own_and_off_by_default():
+    from sgl_amd_mono.kimi_k3 import spec
+    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host as host
+
+    k1, kk = _keys()
+    stock, direct = host.key_of(SimpleNamespace(key=k1), kk), host.key_of(SimpleNamespace(key=k1), kk, True)
+    assert not spec.KDA_X_DIRECT and not stock.x_direct and direct.x_direct
+    assert msgspec.structs.replace(direct, x_direct=False) == stock
+    assert host.key_of(None, kk, True) is None
