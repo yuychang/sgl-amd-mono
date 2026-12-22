@@ -53,6 +53,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import attnres_row, red_words, scalars
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import _arrive_all, dev_emit
+from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit, f32_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
 from sgl_amd_mono.kimi_k31.plan import Plan
@@ -416,6 +417,7 @@ def _lred(c, row, m, shs, wn=None):
     if tid < TP:
         c["poll"]([(c["rsf_own"], tid * m + row, 1)])
     gpu.barrier()
+    _fine(c, "l in")
     if tid < 64:
         live = tid < LSL // 8
         q = fx.min(tid, LSL // 8 - 1)
@@ -606,6 +608,7 @@ def _seam(
         if tid < ct:
             c["poll"]([(pdone, (row // rb) * ct + tid, 1)])
         gpu.barrier()
+        _fine(c, "as in")
     rank = c["rank"]
     ags = [c["ag_of"](p) for p in range(TP)]
 

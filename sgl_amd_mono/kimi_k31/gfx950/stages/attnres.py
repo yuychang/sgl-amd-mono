@@ -31,6 +31,7 @@ from sgl_amd_mono.common.ops import (
     wave_sum,
 )
 from sgl_amd_mono.common.plan import WAVES
+from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 
 LOG2E = 1.4426950408889634
 
@@ -229,6 +230,7 @@ def attnres_row(
         if (tid >= nx) & (tid < nv):
             fx.ptr_store(cached, red + WAVES * nv + tid)
     gpu.barrier()
+    _fine(c, c.get("tl_seam", "as") + " sum")
     tot = [fx.ptr_load(red + WAVES * nv + j) for j in range(nv)]
     gram = {}
     if const_expr(gcache is None):

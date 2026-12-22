@@ -47,6 +47,7 @@ from sgl_amd_mono.kimi_k3.gfx950.attention.kda import (
     sigmoid,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HD, LOG2E, NH, PROJ
+from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 
 
 def bf16r(v):
@@ -259,6 +260,7 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
             if has_c:
                 bo.buffer_store(b, ring_b, h * ring_len + tid)
     gpu.barrier()
+    _fine(c, "kd conv")
     t = fx.min(lane % 16, L - 1)
     gacc = fx.Vector.filled(4, 0.0, fx.Float32)
     for q in range_constexpr(4):
@@ -288,6 +290,7 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
             fx.ptr_store(x0 * sc, qkl + (row * HD + lane))
             fx.ptr_store(x1 * sc, qkl + (row * HD + 64 + lane))
     gpu.barrier()
+    _fine(c, "kd gate")
 
     # recurrence: rows grp * rpt .., K columns k0 .. k0 + kpt
     def dot(x, y):
@@ -350,6 +353,7 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
             if lane % lpr == 0:
                 fx.ptr_store(o, ol + (j * HD + r))
     gpu.barrier()
+    _fine(c, "kd rec")
 
     # gated RMSNorm: wave j = token j
     for jj in range_constexpr((L + WAVES - 1) // WAVES):

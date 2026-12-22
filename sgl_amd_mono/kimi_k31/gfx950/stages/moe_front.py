@@ -71,6 +71,30 @@ FINE_MARKS = (
     "d marks",
     "k keys",
     "k lists",
+    # inside the launch's own stages: a tile's x in ("x"), its K loop and merge out ("mma"), its last K slice in
+    # ("arr"); a seam row's pieces in ("in"), its scalar round done ("sum"); a head's first inputs, all inputs and
+    # outputs done; an o_proj tile's heads in; an RS piece's flags in. A CTA's last task of the stage.
+    "l in",
+    "up x",
+    "up mma",
+    "up arr",
+    "as in",
+    "as sum",
+    "ip x",
+    "ip mma",
+    "ip arr",
+    "kd conv",
+    "kd gate",
+    "kd rec",
+    "op core",
+    "op mma",
+    "op arr",
+    "rs in",
+    "ms in",
+    "ms sum",
+    "fr x",
+    "fr mma",
+    "fr arr",
 )
 
 

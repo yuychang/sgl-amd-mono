@@ -43,6 +43,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     _push_band_flag,
     dev_emit,
 )
+from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit, f32_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
 from sgl_amd_mono.kimi_k31.plan import Plan
@@ -144,6 +145,7 @@ def _rs_piece(
     gpu.barrier()
     if first:
         stamp(tl_on, tls, tid, 3)
+    _fine(c, "rs in")
     band, cj = piece // ct, piece % ct
     # res None: a block-write layer, whose prefix restarts at the attention output
     r_res = (
@@ -236,6 +238,7 @@ def _seam_row(
     gpu.barrier()
     if first:
         stamp(tl_on, tls, tid, 5)
+    _fine(c, "ms in")
     rank = c["rank"]
     ags = [c["ag_of"](p) for p in range(TP)]
 

@@ -586,6 +586,7 @@ def kda_layer(
         post._front_wait(
             env["co"], m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
         )
+        mf._fine(env["cf"], "fr x")
         fbuf = env["sp"](a6, "fbuf")
         mma_tile(
             tid,
@@ -613,6 +614,7 @@ def kda_layer(
             wpre=wpre,
             pad_skip=ps_f,
         )
+        mf._fine(env["cf"], "fr mma")
         _arrive_all(
             tid,
             a6.cnt + fx.Int64(4 * CNT_STRIDE * cnt_f),
@@ -621,6 +623,7 @@ def kda_layer(
             env["slot"],
             CNT_STRIDE,
         )
+        mf._fine(env["cf"], "fr arr")
         mf.finish_front(
             env["cf"],
             fbuf,
@@ -702,7 +705,8 @@ def kda_layer(
                 peers, rank, epoch, slot_i, tail_offs, half, tid, bid, launches
             )
             if const_expr(bool(timeline)):
-                cf["tl_fine"] = tls + TL_FINE
+                cf["tl_fine"] = ca["tl_fine"] = co["tl_fine"] = tls + TL_FINE
+                ca["tl_seam"], co["tl_seam"] = "as", "ms"
 
             def sr(a, region):
                 return sreg(a.scratch, soffs[region], region)
@@ -744,6 +748,7 @@ def kda_layer(
                 )
                 pre._rows_wait(ca, "lagf_own", m0, gu.bm, m, (sk * ktu) // LSL, nown_u)
                 pre._row_rms(ca, m0, gu.bm, m, eps_n, rmsl)
+                mf._fine(cf, "up x")
                 e_, add = atomic_lin(a.acc_u, SL, n0, m, SL, True)
 
                 def scaled(row, col, vals, add=add, m0=m0):
@@ -775,7 +780,9 @@ def kda_layer(
                     wpre=wpre,
                     pad_skip=ps_u,
                 )
+                mf._fine(cf, "up mma")
                 _arrive_all(tid, a.cnt, tile, gu.ks, slot, CNT_STRIDE)
+                mf._fine(cf, "up arr")
                 r0 = m0 + sk * rb_u
                 pre._finish(
                     ca,
@@ -859,6 +866,7 @@ def kda_layer(
                         pre._rows_wait(
                             ca, "agf_own", m0, bmh, m, (sk * kti) // SL, nown_i
                         )
+                        mf._fine(cf, "ip x")
                         mma_tile(
                             tid,
                             xa,
@@ -888,9 +896,11 @@ def kda_layer(
                             fx.Int32(4 * CNT_STRIDE * cnt_i) + ctile * (4 * CNT_STRIDE),
                             fx.Int32(4 * w_ec) + et * (4 * CNT_STRIDE),
                         )
+                        mf._fine(cf, "ip mma")
                         _arrive_all(
                             tid, a3.cnt + fx.Int64(cbase), 0, gi.ks, slot, CNT_STRIDE
                         )
+                        mf._fine(cf, "ip arr")
                         rbh = bmh // gi.ks
                         pre._finish_proj(
                             ca,
@@ -915,6 +925,7 @@ def kda_layer(
                         pre._rows_wait(
                             ca, "agf_own", 0, gi.bm, m, (sk * kti) // SL, nown_i
                         )
+                        mf._fine(cf, "ip x")
                         mma_tile(
                             tid,
                             xa,
@@ -940,6 +951,7 @@ def kda_layer(
                             wpre=wpre,
                             pad_skip=ps_i,
                         )
+                        mf._fine(cf, "ip mma")
                         _arrive_all(
                             tid,
                             a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
@@ -948,6 +960,7 @@ def kda_layer(
                             slot,
                             CNT_STRIDE,
                         )
+                        mf._fine(cf, "ip arr")
                         rbi = gi.bm // gi.ks
                         pre._finish_proj(
                             ca,
@@ -1003,6 +1016,7 @@ def kda_layer(
                     pre._rows_wait(
                         ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
                     )
+                    mf._fine(cf, "ip x")
                     mma_tile(
                         tid,
                         xa,
@@ -1032,6 +1046,7 @@ def kda_layer(
                         wpre=wpre,
                         pad_skip=ps_i,
                     )
+                    mf._fine(cf, "ip mma")
                     _arrive_all(
                         tid,
                         a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
@@ -1040,6 +1055,7 @@ def kda_layer(
                         slot,
                         CNT_STRIDE,
                     )
+                    mf._fine(cf, "ip arr")
                     rbi = gi.bm // gi.ks
                     pre._finish_proj(
                         ca,
@@ -1113,6 +1129,7 @@ def kda_layer(
                     o_fmt,
                 )
                 _heads_wait(ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD)
+                mf._fine(cf, "op core")
                 o_scale = (
                     pre._kda_args(a4.kda_tab)["w_o_scale"]
                     if o_fmt != wfmt.BF16
@@ -1146,6 +1163,7 @@ def kda_layer(
                     wpre=wpre,
                     pad_skip=ps_o,
                 )
+                mf._fine(cf, "op mma")
                 _arrive_all(
                     tid,
                     a4.cnt + fx.Int64(4 * CNT_STRIDE * cnt_o),
@@ -1154,6 +1172,7 @@ def kda_layer(
                     slot,
                     CNT_STRIDE,
                 )
+                mf._fine(cf, "op arr")
                 piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
                 _push_band_flag(
                     co,
@@ -1275,6 +1294,7 @@ def kda_layer(
                     post._front_wait(
                         co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
                     )
+                    mf._fine(cf, "fr x")
                     fbuf = sp(a6, "fbuf")
                     mma_tile(
                         tid,
@@ -1302,6 +1322,7 @@ def kda_layer(
                         wpre=wpre,
                         pad_skip=ps_f,
                     )
+                    mf._fine(cf, "fr mma")
                     _arrive_all(
                         tid,
                         a6.cnt + fx.Int64(4 * CNT_STRIDE * cnt_f),
@@ -1310,6 +1331,7 @@ def kda_layer(
                         slot,
                         CNT_STRIDE,
                     )
+                    mf._fine(cf, "fr arr")
                     r0 = m0 + sk * rbf
                     mf.finish_front(
                         cf,
