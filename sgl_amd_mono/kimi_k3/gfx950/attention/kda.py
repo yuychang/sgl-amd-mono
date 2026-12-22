@@ -298,7 +298,7 @@ def w_scaled(c, rg, r, v):
 def load_x(c):
     """Every slice's x ready -> the bf16 x rows into LDS (rows padded)."""
     s, tid = c["S"], c["tid"]
-    if tid < NA:
+    if tid < c.get("x_flags", NA):  # a flag a seam CTA
         c["poll"]([(c["xrdy"], tid, 1)])
     gpu.barrier()
     words = s * HIDDEN // 8  # 16 B chunks
