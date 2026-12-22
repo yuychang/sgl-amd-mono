@@ -82,7 +82,9 @@ DONE, AGAIN = 1, 2  # VERDICT's first word; AGAIN: mode << 8 | shift << 16 too
 W_ACTIVE, W_MODE, W_LO, W_SHIFT = range(4)
 # LDS result words of the scans
 R_BIN, R_ABOVE, R_COUNT, R_LO, R_HI = 16, 17, 18, 24, 40
-TL_POINTS = 8  # start, scored, staircases out, CUT, keys out, keys in, selected, end
+# start, scored, staircases out, CUT, keys out, keys in, selected, end; then CUT seen by a leaf,
+# inline keys in, VERDICT out, VERDICT seen by a leaf
+TL_POINTS = 12
 
 U32 = fx.Uint32
 _BUILDS: dict = {}
@@ -454,6 +456,7 @@ def stage_send(c, tag):
     cut = fx.Int32(0)
     if active:
         cut = _poll_quads(c["own"] + c["at"]["cut"], [s], tag, CM_DEV)[0]
+    stamp(c["on"], c["tls"], c["tid"], 8)
     keys = c["sk"] + r * c["leaf_keys"]
     comp = c["hist"] + r * c["hist_words"]
     n = active.select(c["leaf_pages"] << 6, fx.Int32(0))
@@ -518,6 +521,7 @@ def stage_head(c, tag):
     inline = fx.min(count, fx.Int32(INLINE))
     more = fx.max(count - (INLINE - 1), fx.Int32(0)) >> 1
     in_off, in_all = _scan(c, inline, 0, WAVES)
+    stamp(c["on"], c["tls"], tid, 9)
     ex_off, ex_all = _scan(c, count - inline, 0, WAVES)
     q_off, q_all = _scan(c, more, 0, WAVES)
     n = in_all + ex_all
@@ -536,6 +540,7 @@ def stage_head(c, tag):
             tag,
             CM_DEV,
         )
+    stamp(c["on"], c["tls"], tid, 10)
     if fits:
         _store_key(c, count > 0, in_off, words[1], words[2] & mask, tid)
         for e in range_constexpr(1, INLINE):
@@ -689,6 +694,7 @@ def stage_next(c, tag):
             c["own"] + c["at"]["verdict"], [c["s0"] + r], tag, CM_DEV
         )
         code, lo = got[0], got[1]
+    stamp(c["on"], c["tls"], c["tid"], 11)
     again = (code & 0xFF) == AGAIN
     # the row's words may still be read above
     _lds_barrier()
