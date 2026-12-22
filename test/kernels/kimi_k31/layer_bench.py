@@ -21,7 +21,7 @@ from chain_bench import EPS, attn_res_ref
 from gemm_coll_bench import graph_us
 from pre_attn_bench import kda_ref, win_bufs, win_ref
 
-from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE, OPT_IP_REG
+from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
 
 TP = 8
 SETS = 3
@@ -681,17 +681,20 @@ def run(args, m, rank, dev, cpu):
         for _ in range(args.wsets - 1)
     ]
 
-    # OPT_IP_REG launches of up to 32 rows read in_proj from its tiled copy (as many as the row-major ones)
+    # OPT_IP_REG launches read in_proj from its tiled copy (as many as the row-major ones)
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
-    any_reg = m <= 32 and any(o & OPT_IP_REG for o in [args.opt] + arm_opts)
-    tiled = [wfmt.tile_bf16(w[1]) for w in wsets] if any_reg else []
+    reg = {
+        o: lay.in_proj_tiled(m, c.inp, wfmt.BF16, o)
+        for o, c in zip([args.opt] + arm_opts, arm_cfgs)
+    }
+    tiled = [wfmt.tile_bf16(w[1]) for w in wsets] if any(reg.values()) else []
 
     def one(i, sb=None, launch=launch, opt=args.opt):
         if i % step == 0:
             epoch[0].add_(1)
         w_up_r, w_ip, wo, wf_dev, w_sd = wsets[i % len(wsets)]
-        if opt & OPT_IP_REG and m <= 32:
+        if reg[opt]:
             w_ip = tiled[i % len(wsets)]
         launch(
             cur["lat_p"][i].data_ptr(),

@@ -180,6 +180,16 @@ def plan(
     return p.check(), pp, po
 
 
+def in_proj_tiled(m, inp, ip_fmt, opt):
+    """Whether a build of m rows with in_proj config ``inp`` reads ``w_ip`` from Kimi-K3's tiled copy (OPT_IP_REG)."""
+    return bool(
+        opt & OPT_IP_REG
+        and ip_fmt == wfmt.BF16
+        and m <= min(ip_reg.MAX_ROWS, inp.bm)
+        and inp.bn == 128
+    )
+
+
 def head_split(m, L, opt):
     """CTAs a KDA head takes under option word ``opt``."""
     for s, bit in ((4, OPT_HEAD_SPLIT4), (2, OPT_HEAD_SPLIT2)):
@@ -278,8 +288,8 @@ def kda_layer(
     MoE tail scales the gathered latent by (else ``w_up`` is ``pre.fold_up``'s copy). ``opt``: OPT_* bits.
     ``gram_cached`` (OPT_GRAM_CACHE builds; else ignored): (a, m), the leading bank snapshots whose Gram
     entries the scratch region ``gcache`` holds for this step when the attention seam / the MLP seam runs
-    (an earlier seam on this scratch stored them: ``attnres.attnres_row``). An OPT_IP_REG build of up to
-    ``ip_reg.MAX_ROWS`` rows reads ``w_ip`` in Kimi-K3's tiled layout (``wfmt.tile_bf16``)."""
+    (an earlier seam on this scratch stored them: ``attnres.attnres_row``). An ``in_proj_tiled``
+    build reads ``w_ip`` in Kimi-K3's tiled layout (``wfmt.tile_bf16``)."""
     # sort: False / None (off), True or "sgl" (SGLang's BM32 small sort + mxfp8 quant), "aux16" (aiter's BM16 aux sort)
     sort = ("sgl" if sort is True else sort) or None
     assert sort is None or sort in mf.SORT_KINDS, sort
@@ -438,13 +448,8 @@ def kda_layer(
     # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
     # in_proj task) and issue those loads before that task (ring builds with an f32 state: read only)
     n_k = (m // L) * k1.NH
-    ip_regs = bool(  # its weights take the registers: no head's loads are held across in_proj then
-        opt & OPT_IP_REG
-        and ip_fmt == wfmt.BF16
-        and m <= ip_reg.MAX_ROWS
-        and tmi == 1
-        and gi.bn == 128
-    )
+    # its weights take the registers: no head's loads are held across in_proj then
+    ip_regs = in_proj_tiled(m, gi, ip_fmt, opt)
     kda_base = max(m, n_u, BLOCKS - n_i)
     kda_ahead = bool(
         opt & OPT_KDA_AHEAD

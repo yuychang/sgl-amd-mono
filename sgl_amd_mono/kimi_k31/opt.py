@@ -73,3 +73,5 @@ WIDE_OPT = (
     | OPT_FRONT_COLS_SMALL
     | OPT_ROUTER_TILES
 )
+# measured on the replay bench only: off until a served run has them (a server takes them through the variable)
+OFF_OPT = OPT_IP_REG | OPT_HEAD_SPLIT2 | OPT_HEAD_SPLIT4
