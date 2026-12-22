@@ -411,6 +411,7 @@ def run(args, m, rank, dev, cpu):
             tl_slots,
             any_gc,
             lay.tail_groups(m, c, nf, args.sort, o),
+            lay.head_split(m, L, o),
         )[0]
         for c, o in zip(arm_cfgs, [args.opt] + arm_opts)
     ]

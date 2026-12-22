@@ -51,6 +51,10 @@ OPT_ROUTER_TILES = 8192
 # in_proj's weights read from Kimi-K3's tiled copy into registers while its CTAs wait for x (``stages.ip_reg``): buckets
 # of up to 32 rows; the launch's ``w_ip`` is then the tiled copy. Same MFMAs in the same order
 OPT_IP_REG = 1 << 20
+# a KDA head's recurrence split over two / four CTAs by state rows (``stages.kda_wide.kda_part``), where every part has a
+# CTA: up to 10 / 5 requests. Same sums in the same order
+OPT_HEAD_SPLIT2 = 1 << 21
+OPT_HEAD_SPLIT4 = 1 << 22
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits

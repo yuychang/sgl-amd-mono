@@ -55,6 +55,8 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
 )
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
+    OPT_HEAD_SPLIT2,
+    OPT_HEAD_SPLIT4,
     OPT_HEADS_EARLY,
     OPT_IP_REG,
     OPT_KDA_AHEAD,
@@ -121,6 +123,7 @@ def plan(
     timeline=False,
     gram_cache=False,
     tail_groups=False,
+    split=1,
 ):
     """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift). ``tail_groups``:
     the build's ``tail_groups(...)`` (0 / False, 1 / True: group CTAs, 3: and OPT_ROUTER_TILES' router tiles)."""
@@ -172,7 +175,17 @@ def plan(
         p.region("ecnt", mf.E * (8 if m <= mf.SORT_MAX_ROWS else 4), peer=False)
         p.region("emark", 8, peer=False)
         p.region("rmark", m * 8, peer=False)
+    if split > 1:  # OPT_HEAD_SPLIT*: the outputs of a head's parts past the first, for its norm
+        p.region("kdo", m * k1.NH * k1.HD * 8, peer=False)
     return p.check(), pp, po
+
+
+def head_split(m, L, opt):
+    """CTAs a KDA head takes under option word ``opt``."""
+    for s, bit in ((4, OPT_HEAD_SPLIT4), (2, OPT_HEAD_SPLIT2)):
+        if opt & bit and (m // L) * k1.NH * s <= BLOCKS:
+            return s
+    return 1
 
 
 def tail_groups(m, cfg, nf, sort, opt):
@@ -335,6 +348,7 @@ def kda_layer(
     # opt: the front's column tiles (mf.front_tiles): with OPT_ROUTER_TILES (tail mode 3) the router columns on
     # their own narrow tiles, the first of the front's tasks
     tmode = tail_groups(m, cfg, nf, sort, opt)
+    split = head_split(m, L, opt) if ring and not state_bf16 else 1
     router = tmode == 3
     rbn, rwm, rwn = mf.ROUTER_TILE[gf.bm] if router else (0, 0, 0)
     ft = mf.front_tiles(gf.bn, rbn if router else None)
@@ -349,6 +363,7 @@ def kda_layer(
         launches if timeline == "slots" else bool(timeline),
         gram_cached is not None,
         tmode,
+        split,
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -437,6 +452,7 @@ def kda_layer(
         and ring
         and not state_bf16
         and not ip_regs
+        and split == 1
         and n_k + n_i > BLOCKS
         and kda_base + n_k <= BLOCKS
     )
@@ -488,6 +504,7 @@ def kda_layer(
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
         | (OPT_IP_REG if ip_regs else 0)
+        | {1: 0, 2: OPT_HEAD_SPLIT2, 4: OPT_HEAD_SPLIT4}[split]
     )
     wrow_f = None
     if front_rows is not None:
@@ -1158,6 +1175,9 @@ def kda_layer(
                             kwl_p,
                             kpt,
                         )
+            elif const_expr(split > 1):
+                ca["kdo"] = sr(a, "kdo")
+                kdaw.kda_parts(ca, st.kw.peek().v.ptr, split)
             else:
                 kdaw.kda_heads(ca, st.kw.peek().v.ptr, kda_base, kpt, kpre)
             stamp(timeline, tls, tid, 5)

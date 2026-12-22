@@ -394,3 +394,245 @@ def kda_heads(c, lds, base=0, kpt=KPT, pre=None):
     of the CTA's one task (at most BLOCKS tasks then)."""
     for task in range(first_task(c["bid"], base), (c["S"] // c["L"]) * NH, BLOCKS):
         kda_head(c, task // NH, task % NH, lds, kpt, pre)
+
+
+# ---- a head on ``split`` CTAs (OPT_HEAD_SPLIT2 / 4), ring builds with an f32 state: a part owns HD / split state rows
+# and runs their recurrence, which no other row enters; every part makes the head's q, k, gates and l2norm itself. Part 0
+# makes the head's ring and window writes (a part its own v rows') and, once the other parts' outputs are in, the norm.
+
+
+def split_rows(split):
+    return HD // split
+
+
+@flyc.jit
+def kda_part(c, req, h, part, split, lds):
+    """Part ``part`` of a (request, head) task: ``kda_head``'s math and summation order on state rows
+    part HD / split .. ."""
+    kpt = KPT
+    L, tid = c["L"], c["tid"]
+    lane, wave = tid % 64, tid // 64
+    a = c["args"]
+    nrow, lead = split_rows(split), part == 0
+    r0 = part * nrow
+    fa_l = lds
+    qkl = lds + L * HD
+    decay = lds + 3 * L * HD
+    vloc = lds + 4 * L * HD
+    ol = lds + 5 * L * HD
+    beta = lds + 6 * L * HD
+    acc_idx = uniform(ld_i32(a["num_acc"], req)) - 1
+    st_idx, st_stride = a["st_idx"], a["st_stride"]
+    slot_c = uniform(ld_i32(st_idx, req * st_stride))
+    slot0 = uniform(ld_i32(st_idx, req * st_stride + acc_idx))
+
+    def ring(name, seq, size):
+        return rsrc(a[name] + fx.Int64(fx.max(slot_c, 0)) * fx.Int64(a[seq]) * size)
+
+    ring_k, ring_v = ring("ring_k", "rk_seq", 2), ring("ring_v", "rv_seq", 2)
+    ring_g, ring_b = ring("ring_g", "rg_seq", 4), ring("ring_b", "rb_seq", 4)
+    ring_len = a["ring_len"]
+    live0, has_c = slot0 >= 0, slot_c >= 0
+
+    # inputs that need no hand-off, issued first: f_b rows, constants, the part's state rows
+    fr = h * HD + wave * 16 + lane % 16
+    fbw = (fr * HD + (lane // 16) * 32) // 2
+    fb = [
+        fx.Vector(
+            bo.buffer_load(rsrc(a["w_fb"]), fbw + 4 * q, vec_width=4, dtype=T.i32)
+        )
+        for q in range(4)
+    ]
+    aa = hw_exp2(ld_f32(a["a_log"], h) * fx.Float32(LOG2E))
+    dt_bias = a["dt_bias"]
+    dtb = [ld_f32(dt_bias, h * HD + wave * 16 + 4 * (lane // 16) + i) for i in range(4)]
+    lpr = HD // kpt
+    offs = tuple(1 << b for b in reversed(range(lpr.bit_length() - 1)))
+    grp, k0 = tid // lpr, (tid % lpr) * kpt
+    works = grp < nrow  # whole waves: nrow x lpr is a multiple of 64
+    r = r0 + fx.min(grp, nrow - 1)
+    base0 = rsrc(a["rstate"] + fx.Int64(fx.max(slot0, 0)) * fx.Int64(a["rs_seq"]) * 4)
+    st = []
+    for q in range_constexpr(kpt // 4):
+        v = fx.Vector(
+            bo.buffer_load(
+                base0, (h * HD + r) * HD + k0 + 4 * q, vec_width=4, dtype=T.f32
+            )
+        )
+        st += [live0.select(v[e], fx.Float32(0.0)) for e in range(4)]
+
+    # conv: the head's q and k channels, and v's of the part's rows
+    kind, d = tid // HD, tid % HD
+    if (tid < 2 * HD) | ((kind == 2) & (d >= r0) & (d < r0 + nrow)):
+        chan = kind * PROJ + h * HD + d
+        cs = a["conv_st"] + fx.Int64(fx.max(slot_c, 0)) * fx.Int64(a["cs_seq"]) * 2
+        co = chan * a["cs_dim"]
+        cs_tok = a["cs_tok"]
+        cw = fx.Vector(
+            bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
+        )
+        win = [ld_bf(cs, co + (acc_idx + j) * cs_tok) for j in range(CONV_W - 1)]
+        xs = c["poll"]([(c["proj"], (req * L + j) * NPROJ + chan, 1) for j in range(L)])
+        seq = win + [f32_of(xs[j][0]) for j in range(L)]
+        mine = lead | (kind == 2)
+        w_row = uniform(ld_i32(a["win_row"], req))
+        if has_c & (w_row >= 0) & mine:
+            wb = rsrc(
+                a["conv_win"] + fx.Int64(fx.max(w_row, 0)) * fx.Int64(a["cw_seq"]) * 2
+            )
+            cw_tok, cw_q = a["cw_tok"], a["cw_q"]
+            for j in range_constexpr(L):
+                for q in range_constexpr(CONV_W - 1):
+                    bo.buffer_store(
+                        fx.Float32(seq[j + 1 + q]).to(fx.BFloat16),
+                        wb,
+                        j * cw_tok + q * cw_q + chan,
+                    )
+        for j in range_constexpr(L):
+            acc = fx.Float32(0.0)
+            for q in range_constexpr(CONV_W):
+                acc = acc + cw[q] * seq[j + q]
+            o = bf16r(acc * sigmoid(acc))
+            at = (h * ring_len + j) * HD + d
+            if has_c & mine & (kind == 1):
+                bo.buffer_store(fx.Float32(o).to(fx.BFloat16), ring_k, at)
+            if has_c & (kind == 2):
+                bo.buffer_store(fx.Float32(o).to(fx.BFloat16), ring_v, at)
+            if kind < 2:
+                fx.ptr_store(o, qkl + ((2 * j + kind) * HD + d))
+            if kind == 2:
+                fx.ptr_store(o, vloc + (j * HD + d))
+
+    # gates: f_a [L][128] and beta, then the gate MFMAs and the l2norms, as ``kda_head``
+    n_fa = L * HD
+    for i in range_constexpr((n_fa + THREADS - 1) // THREADS):
+        e = fx.min(tid + THREADS * i, n_fa - 1)
+        got = c["poll"]([(c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1)])
+        if tid + THREADS * i < n_fa:
+            fx.ptr_store(f32_of(got[0][0]), fa_l + e)
+    if tid < L:
+        b = sigmoid(
+            f32_of(
+                c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)])[0][0]
+            )
+        )
+        fx.ptr_store(b, beta + tid)
+        if has_c & lead:
+            bo.buffer_store(b, ring_b, h * ring_len + tid)
+    gpu.barrier()
+    _fine(c, "kd conv")
+    t = fx.min(lane % 16, L - 1)
+    gacc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for q in range_constexpr(4):
+        kb = (lane // 16) * 32 + 8 * q
+        xb = fx.Vector.from_elements(
+            [fx.ptr_load(fa_l + (t * HD + kb + e)) for e in range(8)], fx.Float32
+        ).to(fx.BFloat16)
+        gacc = mfma_bf16(fb[q].bitcast(fx.BFloat16), xb, gacc)
+    for i in range_constexpr(4):
+        kk = wave * 16 + 4 * (lane // 16) + i
+        g = bf16r(gacc[i]) + dtb[i]
+        gate = fx.Float32(c["lb"]) * sigmoid(aa * g)
+        if lane % 16 < L:
+            fx.ptr_store(hw_exp2(gate * fx.Float32(LOG2E)), decay + (t * HD + kk))
+            if has_c & lead:
+                bo.buffer_store(gate, ring_g, (h * ring_len + t) * HD + kk)
+    for rr in range_constexpr((2 * L + WAVES - 1) // WAVES):
+        row = fx.min(wave + WAVES * rr, 2 * L - 1)
+        x0 = fx.ptr_load(qkl + (row * HD + lane))
+        x1 = fx.ptr_load(qkl + (row * HD + 64 + lane))
+        ss = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
+        sc = hw_rsq(ss + fx.Float32(1e-6))
+        sc = (row % 2 == 0).select(sc * fx.Float32(HD**-0.5), sc)
+        if wave + WAVES * rr < 2 * L:
+            fx.ptr_store(x0 * sc, qkl + (row * HD + lane))
+            fx.ptr_store(x1 * sc, qkl + (row * HD + 64 + lane))
+    gpu.barrier()
+    _fine(c, "kd gate")
+
+    def dot(x, y):
+        acc = x[0] * y[0]
+        for e in range_constexpr(1, kpt):
+            acc = acc + x[e] * y[e]
+        return acc
+
+    def lds_vec(at):
+        return [
+            x
+            for q in range(kpt // 4)
+            for x in fx.Vector(
+                fx.ptr_load(at + 4 * q, result_type=fx.Vector.make_type(4, fx.Float32))
+            )
+        ]
+
+    if works:
+        s_ = list(st)
+        for j in range_constexpr(L):
+            qv = lds_vec(qkl + ((2 * j) * HD + k0))
+            kv = lds_vec(qkl + ((2 * j + 1) * HD + k0))
+            dk = lds_vec(decay + (j * HD + k0))
+            bj = fx.ptr_load(beta + j)
+            s_ = [s_[e] * dk[e] for e in range(kpt)]
+            p = butterfly(dot(s_, kv), offs)
+            vn = (fx.ptr_load(vloc + (j * HD + r)) - p) * bj
+            s_ = [s_[e] + vn * kv[e] for e in range(kpt)]
+            o = butterfly(dot(s_, qv), offs)
+            o = live0.select(bf16r(o), fx.Float32(0.0))
+            if lane % lpr == 0:
+                if lead:
+                    fx.ptr_store(o, ol + (j * HD + r))
+                else:
+                    c["put"](c["kdo"], ((req * NH + h) * L + j) * HD + r, o)
+    gpu.barrier()
+    _fine(c, "kd rec")
+    if lead:
+        # the other parts' rows, then ``kda_head``'s gated RMSNorm: wave j = token j
+        n_in = L * (HD - nrow)
+        for i in range_constexpr((n_in + THREADS - 1) // THREADS):
+            e = fx.min(tid + THREADS * i, n_in - 1)
+            j, rr = e // (HD - nrow), nrow + e % (HD - nrow)
+            got = c["poll"]([(c["kdo"], ((req * NH + h) * L + j) * HD + rr, 1)])
+            if tid + THREADS * i < n_in:
+                fx.ptr_store(f32_of(got[0][0]), ol + (j * HD + rr))
+        gpu.barrier()
+        for jj in range_constexpr((L + WAVES - 1) // WAVES):
+            j = fx.min(wave + WAVES * jj, L - 1)
+            x0 = fx.ptr_load(ol + (j * HD + lane))
+            x1 = fx.ptr_load(ol + (j * HD + 64 + lane))
+            ss = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
+            rr_ = hw_rsq(ss * fx.Float32(1.0 / HD) + fx.Float32(c["onorm_eps"]))
+            g2 = c["poll"](
+                [
+                    (
+                        c["proj"],
+                        (req * L + j) * NPROJ + G2_0 + h * HD + lane + 64 * u,
+                        1,
+                    )
+                    for u in range(2)
+                ]
+            )
+            if wave + WAVES * jj < L:
+                on_w, core_out = a["on_w"], rsrc(a["core_out"])
+                for u, x in ((0, x0), (1, x1)):
+                    e = lane + 64 * u
+                    y = x * rr_ * ld_bf(on_w, e) * sigmoid(f32_of(g2[u][0]))
+                    bo.buffer_store(
+                        y.to(fx.BFloat16),
+                        core_out,
+                        (req * L + j) * PROJ + h * HD + e,
+                        cache_modifier=CM_DEV,
+                    )
+        rocdl.s_waitcnt(vmcnt=0)
+        gpu.barrier()
+        if tid == 0:
+            c["put"](c["kdone"], req * NH + h, fx.Int32(1))
+    gpu.barrier()
+
+
+@flyc.jit
+def kda_parts(c, lds, split):
+    """Every part of every head, at most one a CTA: the lead parts on CTAs 0 .., then part 1's, .."""
+    n = (c["S"] // c["L"]) * NH
+    t = c["bid"]
+    if t < n * split:
+        kda_part(c, (t % n) // NH, (t % n) % NH, t // n, split, lds)
