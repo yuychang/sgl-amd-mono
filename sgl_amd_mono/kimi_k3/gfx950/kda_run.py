@@ -79,6 +79,8 @@ class KdaRunBuild(msgspec.Struct, frozen=True):
     # >= 0: no in_proj on the seam's CTAs, which could read theirs only after the seam. All 393 row groups on the
     # others, two each, the second's first ``ahead`` chunks (of 7) read as early as the first group
     ahead: int = -1
+    # o_proj's later tasks do not wait for the first one's pushes to be acknowledged (``stage_oproj``)
+    loads_done: bool = False
 
 
 def supported(key: KdaRunBuild) -> bool:
@@ -178,6 +180,7 @@ def _layer(f, key, m, li):
     c = f.k2_context(
         {**vars(a), "x_dbg": 0}, m.lds, m.rl, m.st, scratch, own, bases, par, slot, mb2, m.rank, tid, bid
     )  # fmt: skip
+    c["loads_done"] = key.loads_done
     one.k2_half(c, f, a.w_sd)
     if li == key.layers - 1:
         if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
@@ -200,6 +203,7 @@ def build(key: KdaRunBuild):
         f"k3_mono_kda_run{key.layers}_s{f.s}_nb{kk.nblocks}_t{int(f.timeline)}_w{key.k1.wfmt}_{key.seam}"
         + ("_hold" if key.hold else "")
         + (f"_a{key.ahead}" if key.ahead >= 0 else "")
+        + ("_ld" if key.loads_done else "")
         + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
     )
 

@@ -31,7 +31,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.ops import KernArgs, ld_i32, sload64, uniform
+from sgl_amd_mono.common.ops import KernArgs, ld_i32, sload64, uniform, wait_vmem
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -183,6 +183,10 @@ def stage_oproj(c, bid):
     zero = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(8)]
     ops = [_o_issue(c, t0 + O_N * j, zero) for j in range(O_ROUNDS)]
     load_core(c)
+    if const_expr(c.get("loads_done", False)):
+        # every load is back: nothing is waited for here, but the compiler otherwise asks for the weights
+        # again after the first task's pushes, and on gfx9 that wait counts the pushes too
+        wait_vmem()
     mark(c, 25)
     for j in range_constexpr(O_ROUNDS):
         t = t0 + O_N * j
