@@ -192,7 +192,7 @@ def in_proj_tiled(m, L, inp, ip_fmt, opt):
     return bool(
         opt & OPT_IP_REG
         and ip_fmt == wfmt.BF16
-        and m <= min(ip_reg.MAX_ROWS, inp.bm)
+        and m <= min(ip_reg.USE_ROWS, inp.bm)
         and inp.bn == 128
         and (m // L) * k1.NH <= BLOCKS
     )
