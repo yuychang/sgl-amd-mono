@@ -277,6 +277,7 @@ def _finish_proj(c, out, m, nin, r0, rb, n0, bn, ks, proj):
                     (row * nin + col) // 2,
                     cache_modifier=CM_DEV,
                 )
+    coll.issued(c)
 
 
 @flyc.jit
@@ -383,6 +384,7 @@ def _push_all(c, bid, m, lat_p, sh_p):
         # exist past THREADS / 64 tasks (m > 256 rows), and its row's flag was never set
         if (tid == 64 * (r % waves) + r // waves) & live:
             c["put"](c["rsf_of"](j), rank * m + row, fx.Int32(1))
+    coll.issued(c)
 
 
 def _sum8(c, region, base, stride):
@@ -472,6 +474,7 @@ def _lred(c, row, m, shs, wn=None):
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     coll.put_each_peer(c, [("lagf", rank * m + row, fx.Int32(1))])
+    coll.issued(c)
 
 
 @flyc.jit
@@ -579,6 +582,7 @@ def _finish(
     # a partial tile's pieces past row m: no piece of the region (the index would land past it)
     if (tid == 0) & (r0 < m):
         c["put"](pdone, piece, fx.Int32(1))
+    coll.issued(c)
 
 
 @flyc.jit
@@ -673,6 +677,7 @@ def _seam(
         [("agf", rank * m + row, fx.Int32(1))]
         + ([("capf", rank * m + row, fx.Int32(1))] if cap_mode is not None else []),
     )
+    coll.issued(c)
 
 
 @flyc.jit

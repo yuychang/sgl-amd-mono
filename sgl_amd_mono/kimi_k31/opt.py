@@ -59,6 +59,9 @@ OPT_HEAD_SPLIT4 = 1 << 22
 # a block-write launch also gathers the bank row it writes (the raw prefix, as DSpark's "prefix" capture of the layer
 # before it does) and SGLang's bank takes that copy: no all-gather after the launch (wide.py only)
 OPT_BANK_ROW = 1 << 23
+# a CTA's hand-off stores are all issued before one of its waves polls again (``stages.coll.issued``): a polling wave can
+# keep the others of its CTA from issuing, and the poll may need what they store (kda_layer only)
+OPT_POLL_FENCE = 1 << 24
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -78,4 +81,6 @@ WIDE_OPT = (
     | OPT_ROUTER_TILES
 )
 # measured on the replay bench only: off until a served run has them (a server takes them through the variable)
-OFF_OPT = OPT_IP_REG | OPT_HEAD_SPLIT2 | OPT_HEAD_SPLIT4 | OPT_BANK_ROW
+OFF_OPT = (
+    OPT_IP_REG | OPT_HEAD_SPLIT2 | OPT_HEAD_SPLIT4 | OPT_BANK_ROW | OPT_POLL_FENCE
+)

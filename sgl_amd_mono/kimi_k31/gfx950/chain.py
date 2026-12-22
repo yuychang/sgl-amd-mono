@@ -201,6 +201,7 @@ def _rs_piece(
     gpu.barrier()
     if tid == 0:
         c["put"](pdone, piece, fx.Int32(1))
+    coll.issued(c)
 
 
 @flyc.jit
@@ -279,6 +280,7 @@ def _seam_row(
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     coll.put_each_peer(c, [("agf", rank * m + row, fx.Int32(1))])
+    coll.issued(c)
 
 
 @flyc.jit

@@ -59,6 +59,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_HEAD_SPLIT4,
     OPT_HEADS_EARLY,
     OPT_IP_REG,
+    OPT_POLL_FENCE,
     OPT_KDA_AHEAD,
     OPT_PAD_SKIP,
     OPT_ROUTER_TILES,
@@ -512,6 +513,7 @@ def kda_layer(
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
         | (OPT_IP_REG if ip_regs else 0)
+        | (opt & OPT_POLL_FENCE)
         | {1: 0, 2: OPT_HEAD_SPLIT2, 4: OPT_HEAD_SPLIT4}[split]
     )
     wrow_f = None
@@ -760,6 +762,8 @@ def kda_layer(
             if const_expr(bool(timeline)):
                 cf["tl_fine"] = ca["tl_fine"] = co["tl_fine"] = tls + TL_FINE
                 ca["tl_seam"], co["tl_seam"] = "as", "ms"
+
+            ca["fence"] = co["fence"] = cf["fence"] = bool(opt & OPT_POLL_FENCE)
 
             def sr(a, region):
                 return sreg(a.scratch, soffs[region], region)
