@@ -127,6 +127,7 @@ def stage_slice(c, task, ld=None):
     # under ``fold`` the reduce CTAs read the updated prefix back: store it
     # device-coherent (they may sit on another XCD)
     pre_cm = CM_DEV if c.get("fold", False) else 0
+    bank_cm = CM_DEV if c.get("bank_dev", False) else 0  # kda_layer.KdaLayerBuild.bank_diag
     n = s * ns * QC  # threads' work items
     for i in range_constexpr((n + THREADS - 1) // THREADS):
         live, e, row, t, src, col = _slice_item(c, task, i)
@@ -168,7 +169,7 @@ def stage_slice(c, task, ld=None):
                     bf4_words(pre),
                     rsrc(a["blocks"]),
                     (t * a["blk_sm"] + c["write_idx"] * a["blk_sr"] + col) // 2,
-                    cache_modifier=CM_DEV if c.get("bank_dev", False) else 0,
+                    cache_modifier=bank_cm,
                 )
         v = [
             live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
