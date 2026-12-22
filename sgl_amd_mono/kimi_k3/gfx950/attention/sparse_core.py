@@ -42,7 +42,6 @@ from sgl_amd_mono.common.ops import (
     ld_i32,
     load_ptr64,
     mfma_bf16,
-    permlane_swap,
     rsrc,
     uniform,
     xshfl,
@@ -71,6 +70,7 @@ HALF = (16, 8, 4, 2, 1)  # the xor offsets of a reduction over 32 lanes
 QS = KS = QK // 2 + 4
 XS = LAT // 2 + 4
 MERGES = ROWS * WAVES * (HEADS // 4)
+SPW = SPLITS // WAVES  # splits a wave of a merge task sums
 UV_ROWS = 32  # w_vc output columns a CTA
 UV_TASKS = HEADS * VDIM // UV_ROWS
 PART_QUADS = MERGES * SPLITS * 16 * 3
@@ -97,8 +97,9 @@ def scratch_bytes() -> int:
 
 def part_quad(merge, split, col, q):
     """Quad ``q`` of the 4 heads by 4 columns ``col`` that split ``split`` hands merge task
-    ``merge`` = (row, 64 columns, 4 heads)."""
-    return ((merge * SPLITS + split) * 16 + col) * 3 + q
+    ``merge`` = (row, 64 columns, 4 heads). The 16 columns of a quad lie together, as one store
+    writes them and one load reads them: whole cache lines on both sides."""
+    return ((merge * SPLITS + split) * 3 + q) * 16 + col
 
 
 def x_quad(head, row, cols, col):
@@ -136,22 +137,6 @@ def _fp8x4_scaled(word, scale):
             )
         )
         out.append(_bits(bf16_pair(pair[0] * scale, pair[1] * scale)))
-    return out
-
-
-def _halve(vals, off, lane):
-    """Of 2 n values a lane, the sums over the pair (lane, lane ^ off): the lane with the bit
-    clear keeps the first n, the other the last n."""
-    n = len(vals) // 2
-    out = []
-    for i in range_constexpr(n):
-        x, y = vals[i], vals[n + i]
-        if off >= 16:
-            a, b = permlane_swap(off, _bits(x), _bits(y))
-            out.append(_f32(a) + _f32(b))
-        else:
-            hi = (lane & off) != 0
-            out.append(hi.select(y, x) + xshfl(hi.select(x, y), off))
     return out
 
 
@@ -333,41 +318,61 @@ def stage_values(c, tag):
 # ---------------------------------------------------------------- the merge
 @flyc.jit
 def stage_merge(c, tag):
-    """CTA b: row b // 24, columns 64 (b % 24 // 3) .., heads 4 (b % 3) ..: lane s the partial of
-    split s, a half wave four columns. The sum over the splits halves what a lane holds a step."""
-    tid, lane, b = c["tid"], c["lane"], c["bid"]
-    s, col = lane % 32, tid // 32
+    """CTA b: row b // 24, columns 64 (b % 24 // 3) .., heads 4 (b % 3) ... Wave w takes splits
+    4 w .. + 3, lane l < 48 their quad l // 16 of columns l % 16: the weighted sum of the four,
+    then of the eight waves."""
+    tid, lane, wave, b = c["tid"], c["lane"], c["wave"], c["bid"]
+    at = fx.min(lane, 47)
+    q, col, s0 = at // 16, at % 16, wave * SPW
     w = _poll_quads(
-        c["part"], [part_quad(b, s, col, q) for q in range(3)], tag, CM_DEV
+        c["part"], [part_quad(b, s0 + i, col, q) for i in range(SPW)], tag, CM_DEV
     )
     stamp(c["on"], c["tls"], tid, 6)
-    lse = _f32(w[8])  # of head 4 (b % 3) + col % 4
-    top = butterfly(lse, HALF, fx.max)
-    mass = butterfly(hw_exp2(lse - top), HALF)
-    if col < 4:
-        fx.ptr_store(
-            hw_exp2(lse - top - fmath.log2(fx.max(mass, fx.Float32(1.0e-30)))),
-            c["sc"] + (col * 32 + s),
-        )
+    # the last quad's third word: the lse of head col % 4
+    if (lane >= 32) & (lane < 36):
+        for i in range_constexpr(SPW):
+            fx.ptr_store(_f32(w[3 * i + 2]), c["sc"] + (col * SPLITS + s0 + i))
     _lds_barrier()
-    vals = []
-    for e in range_constexpr(4):
-        sc = fx.ptr_load(c["sc"] + (e * 32 + s))
+    if wave < 2:
+        mine = c["sc"] + ((wave * 2 + lane // 32) * SPLITS + lane % 32)
+        lse = fx.ptr_load(mine)
+        top = butterfly(lse, HALF, fx.max)
+        mass = butterfly(hw_exp2(lse - top), HALF)
+        scale = hw_exp2(lse - top - fmath.log2(fx.max(mass, fx.Float32(1.0e-30))))
+        fx.ptr_store(scale, mine)
+    _lds_barrier()
+    # word j of quad q: head (3 q + j) // 2 of the four, column pair (3 q + j) % 2
+    sums = [fx.Float32(0.0) for _ in range(6)]
+    for j in range_constexpr(3):
+        head = fx.min((3 * q + j) // 2, 3)
+        for i in range_constexpr(SPW):
+            sc = fx.ptr_load(c["sc"] + (head * SPLITS + s0 + i))
+            sums[2 * j] = sums[2 * j] + bf_lo(w[3 * i + j]) * sc
+            sums[2 * j + 1] = sums[2 * j + 1] + bf_hi(w[3 * i + j]) * sc
+    # in the KV rows' place, which the attention is done with
+    if lane < 48:
+        for j in range_constexpr(3):
+            fx.ptr_store(
+                _ints([_bits(sums[2 * j]), _bits(sums[2 * j + 1])]),
+                c["kt"] + ((wave * 48 + at) * 6 + 2 * j),
+            )
+    _lds_barrier()
+    if tid < 64:
+        e, col = tid // 16, tid % 16
+        words = []
         for h in range_constexpr(2):
-            vals += [bf_lo(w[2 * e + h]) * sc, bf_hi(w[2 * e + h]) * sc]
-    for off in (16, 8, 4, 2):
-        vals = _halve(vals, off, lane)
-    v = vals[0] + xshfl(vals[0], 1)
-    # lane bits 16 and 8: the head of the four; 4 and 2: the column of the four
-    w0 = bf16_pair(v, xshfl(v, 2))
-    w1 = xshfl(w0, 4)
-    if lane % 8 == 0:
-        head = (b % 3) * 4 + (lane // 8) % 4
-        row, wave_cols = b // 24, b % 24 // 3
+            k = 2 * e + h
+            lo, hi = fx.Float32(0.0), fx.Float32(0.0)
+            for v in range_constexpr(WAVES):
+                part = _v2i(
+                    c["kt"] + ((v * 48 + k // 3 * 16 + col) * 6 + k % 3 * 2)
+                )
+                lo, hi = lo + _f32(part[0]), hi + _f32(part[1])
+            words.append(_bits(bf16_pair(lo, hi)))
         _put_quad(
             c["x"],
-            x_quad(head, row, wave_cols, col),
-            [_bits(w0), _bits(w1), fx.Int32(0)],
+            x_quad((b % 3) * 4 + e, b // 24, b % 24 // 3, col),
+            [*words, fx.Int32(0)],
             tag,
             CM_DEV,
         )
