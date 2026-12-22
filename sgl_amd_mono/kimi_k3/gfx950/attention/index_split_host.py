@@ -15,8 +15,20 @@ from sgl_amd_mono.kimi_k3.gfx950.attention import index_split
 
 logger = logging.getLogger(__name__)
 
-# ``dsa_indexer_hip._fp4_topk_dcp1`` calls this attribute of the indexer when a forward sets it
+# ``dsa_indexer_hip._fp4_topk_dcp1`` calls this attribute of the indexer when a forward sets it.
+# Not in SGLANG_READS: an SGLang without it is refused at build (``refusal``), not an error.
 HOOK = "_mono_topk"
+SGLANG_READS = {
+    "srt/layers/attention/dsa/dsa_indexer_hip.py": (
+        "_fp4_topk",
+        "max_cols",
+    ),
+    "srt/layers/attention/dsa/dsa_indexer.py": (
+        "n_heads",
+        "num_init_tokens",
+        "num_local_tokens",
+    ),
+}
 
 
 def table_width(layers) -> Optional[int]:
