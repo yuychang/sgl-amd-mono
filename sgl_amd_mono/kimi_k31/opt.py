@@ -78,6 +78,14 @@ OPT_NORM_AHEAD = 1 << 28
 # the CTA's in_proj task, its f_b and state rows while that task's K slices merge, into the LDS its x has left; then one
 # round of polls where it took four, and no address looked up on the way to the core (kda_layer)
 OPT_HEAD_AHEAD = 1 << 29
+# past 128 rows (22 requests of 6 tokens), where the launches lose the group tail and take tiles of 192 rows for 132:
+# OPT_TAIL_GROUPS up to moe_front.GROUP_WRAP_ROWS rows: one group a four rows and the 224 shared down tasks no longer fit
+# the CTAs in one round there, and the few past it run behind a group's routing (kda_layer and dsa_post)
+OPT_TAIL_WRAP = 1 << 31
+# wide.py's tile configs, same K slices and sums: one row tile for the MoE front in place of two, each weight byte read
+# once (wide.FIT_FRONT_WIDE; kda_layer and dsa_post), and in_proj's row tile cut to 160 rows (wide.FIT_INP)
+OPT_FRONT_FIT = 1 << 32
+OPT_INP_FIT = 1 << 33
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -107,4 +115,7 @@ OFF_OPT = (
     | OPT_X_DIRECT
     | OPT_NORM_AHEAD
     | OPT_HEAD_AHEAD
+    | OPT_TAIL_WRAP
+    | OPT_FRONT_FIT
+    | OPT_INP_FIT
 )

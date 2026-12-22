@@ -44,18 +44,19 @@ def _inp(b, L):
 
 
 def test_tiled_in_proj_only_where_its_operands_fit() -> None:
-    """OPT_IP_REG reads the tiled copy in buckets of up to ``MAX_ROWS`` rows with a bf16 in_proj, and nowhere without
+    """OPT_IP_REG reads the tiled copy in buckets of up to ``USE_ROWS`` rows with a bf16 in_proj, and nowhere without
     the bit; x and the operands that wait in LDS leave room for the CTA's other 3 KB."""
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
     from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
     from sgl_amd_mono.kimi_k31.gfx950.stages import ip_reg
 
+    assert ip_reg.USE_ROWS <= ip_reg.MAX_ROWS
     for L in wide.SUPPORTED_L:
         for b in wide.buckets(L):
             inp = _inp(b, L)
             on = lay.in_proj_tiled(b, L, inp, wfmt.BF16, opt.OPT_IP_REG)
             # no bucket with more heads than CTAs: its build takes OPT_HEADS_EARLY's row-major half tiles
-            assert on == (b <= ip_reg.MAX_ROWS and b // L * 12 <= 256), (b, L)
+            assert on == (b <= ip_reg.USE_ROWS and b // L * 12 <= 256), (b, L)
             if on:
                 kt = 7168 // inp.ks
                 assert inp.bm >= b and kt == 256 * ip_reg.XR and kt % 128 == 0
@@ -89,8 +90,8 @@ def test_wide_hands_each_bucket_its_in_proj(monkeypatch) -> None:
     pk = SimpleNamespace(w=dict(w_ip=row_major), w_ip_tiled=tiles, ip_fmt=wfmt.BF16)
     w = object.__new__(wide.Wide)
     w.L = 8
-    assert w._in_proj(pk, 16) is tiles and w._in_proj(pk, 64) is tiles
-    assert w._in_proj(pk, 192) is row_major
+    assert w._in_proj(pk, 16) is tiles and w._in_proj(pk, 48) is tiles
+    assert w._in_proj(pk, 56) is row_major and w._in_proj(pk, 192) is row_major
     monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT")
     assert w._in_proj(pk, 16) is row_major
 

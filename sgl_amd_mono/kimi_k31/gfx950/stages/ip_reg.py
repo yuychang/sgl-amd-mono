@@ -25,6 +25,9 @@ KM = 32  # K an MFMA sums
 XR = 7  # 16 B x pieces a thread has in flight (one shot): a row of the K slice is 32 threads x 7
 ONE_SHOT = 32
 MAX_ROWS = 128
+# buckets that use it: against the launch without it -4.6 us at 48 rows, -2.8 at 54, about +1 at 64 and +1.2 at 102. Past 56 rows
+# in_proj CTAs have a seam row to make before they can read weights ahead, and x's LDS reads double
+USE_ROWS = 54
 
 
 def n_lds(m):

@@ -114,7 +114,7 @@ def gathered_tiles(bn):
 
 
 # OPT_ROUTER_TILES (kimi_k31.opt): front row tile -> the router tiles' (columns, wave rows, wave columns)
-ROUTER_TILE = {64: (32, 4, 2), 96: (64, 2, 4), 128: (32, 4, 2)}
+ROUTER_TILE = {64: (32, 4, 2), 96: (64, 2, 4), 128: (32, 4, 2), 160: (64, 2, 4), 192: (32, 4, 2)}
 
 
 def front_tiles(bn, rbn=None):
@@ -597,6 +597,7 @@ HEAD_SLOTS = (
     E // 64 + 1
 )  # a lane's sorted candidates and the spent lane's pad, (key, tie word) each
 GROUP_MAX_ROWS = 128
+GROUP_WRAP_ROWS = 192  # with OPT_TAIL_WRAP
 
 
 def route_groups(m):
@@ -615,31 +616,33 @@ def tail_mode(opt, m, sort, gf, nf, n_s):
     tasks under option word ``opt``: 0 as ever, 1 on group CTAs (``groups_apply``), 3 on group CTAs with the
     router columns on their own tiles (OPT_ROUTER_TILES: one front row tile, and the groups still clear of the
     front's tasks)."""
-    from sgl_amd_mono.kimi_k31.opt import OPT_ROUTER_TILES
+    from sgl_amd_mono.kimi_k31.opt import OPT_ROUTER_TILES, OPT_TAIL_WRAP
 
     assert nf == NF
+    wrap = bool(opt & OPT_TAIL_WRAP)
     tm = (m + gf.bm - 1) // gf.bm
     on = opt & groups_bit(m)
-    if not groups_apply(on, m, sort, tm * front_tiles(gf.bn)["tnf"] * gf.ks, n_s):
+    if not groups_apply(on, m, sort, tm * front_tiles(gf.bn)["tnf"] * gf.ks, n_s, wrap):
         return 0
     if opt & OPT_ROUTER_TILES and tm == 1 and gf.bm in ROUTER_TILE:
         n_f = front_tiles(gf.bn, ROUTER_TILE[gf.bm][0])["tnf"] * gf.ks
-        if groups_apply(on, m, sort, n_f, n_s):
+        if groups_apply(on, m, sort, n_f, n_s, wrap):
             return 3
     return 1
 
 
-def groups_apply(on, m, sort, n_f, n_s):
+def groups_apply(on, m, sort, n_f, n_s, wrap=False):
     """Whether the bucket's group bit (``on``: opt & ``groups_bit(m)``) applies to a build of m rows with
     ``sort``, n_f front tasks (on the last CTAs) and n_s shared down tasks: the groups on CTAs 0 ..
     route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs, the shared down tasks after them
-    in one round."""
+    in one round. ``wrap`` (OPT_TAIL_WRAP): past GROUP_MAX_ROWS rows the shared down tasks that find no CTA after
+    the groups run on the first groups' CTAs, behind their routing."""
     n_g = route_groups(m)
+    past = wrap and GROUP_MAX_ROWS < m <= GROUP_WRAP_ROWS and n_s <= BLOCKS
     return bool(
         on
         and sort == "aux16"
-        and m <= GROUP_MAX_ROWS
-        and n_g + n_s <= BLOCKS
+        and (past or (m <= GROUP_MAX_ROWS and n_g + n_s <= BLOCKS))
         and n_g <= BLOCKS - max(n_f, m)
     )
 

@@ -492,3 +492,33 @@ def test_default_option_word_tiles_fit_one_round() -> None:
         if bad := _over(b, 1, wide._row_cfgs(b, WIDE_OPT)):
             over[b] = bad
     assert not over, over
+
+
+def test_bits_past_128_rows_leave_the_others_alone_and_fit_one_round(monkeypatch) -> None:
+    """OPT_TAIL_WRAP / OPT_FRONT_FIT / OPT_INP_FIT: no tile and no tail changes up to 128 rows; past it the group tail
+    is on, every stage stays in one round, the K slices are today's, and the word reaches the launches whole."""
+    from sgl_amd_mono.kimi_k31 import opt as o
+    from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
+
+    base = o.WIDE_OPT
+    word = base | o.OPT_TAIL_WRAP | o.OPT_FRONT_FIT | o.OPT_INP_FIT
+    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT", value=str(word))
+    assert wide._layer_opt() == word > 1 << 32
+    for b in range(wide.NARROW + 1, 257):
+        old, new = wide._row_cfgs(b, base), wide._row_cfgs(b, word)
+        cfg, was = _cfg(new), _cfg(old)
+        mode = lay.tail_groups(b, cfg, wide.NF, "aux16", word)
+        assert mode == dp.tail_groups(b, cfg.front, cfg.sdown, wide.NF, "aux16", word)
+        if b <= mf.GROUP_MAX_ROWS or b > mf.GROUP_WRAP_ROWS:
+            assert old == new and mode == lay.tail_groups(b, was, wide.NF, "aux16", base), b
+            continue
+        assert mode == 3 and lay.tail_groups(b, was, wide.NF, "aux16", base) == 0, b
+        assert not _over(b, 1, new), (b, _over(b, 1, new))
+        assert (cfg.front.ks, cfg.inp.ks) == (was.front.ks, was.inp.ks), b
+        for g in (cfg.front, cfg.inp):
+            assert g.wm * g.wn == 8 and g.bm % (16 * g.wm) == 0 and g.bn % (16 * g.wn) == 0, (b, g)
+        assert b <= cfg.front.bm and b <= cfg.inp.bm
+        ft = mf.front_tiles(cfg.front.bn, mf.ROUTER_TILE[cfg.front.bm][0])
+        n_g, n_s = mf.route_groups(b), -(-b // cfg.sdown.bm) * (lay.H // cfg.sdown.bn)
+        assert n_g <= BLOCKS - max(ft["tnf"] * cfg.front.ks, b) and n_s <= BLOCKS < n_g + n_s
+        assert 8 * ft["ntr"] <= 64 and 8 * -(-ft["ntg"] // 2) <= 64
