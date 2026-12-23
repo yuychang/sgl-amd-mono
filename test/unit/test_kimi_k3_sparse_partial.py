@@ -114,8 +114,9 @@ def step(rows, **changed):
 
 def test_only_widths_built_at_load_are_taken(host):
     """A build inside a graph capture aborts the process, and 48 rows and up are SGLang's."""
-    widths = host.served_widths((1, 2, 6, 7, 8, 16, 24, 32, 40, 48, 64), 8)
-    assert widths == (8, 16, 24, 32, 40) and host.served_widths((6, 8, 36, 42, 48), 6) == (6, 36, 42)
+    routed = (1, 2, 6, 7, 8, 16, 24, 32, 40, 48, 64)
+    widths = host.served_widths(routed, 8, most=99)
+    assert widths == (8, 16, 24, 32, 40) and host.served_widths((6, 8, 36, 42, 48), 6, most=99) == (6, 36, 42)
     part = host.SparsePartial(RUNNER, widths)
     assert [rows for rows, _ in host.launched] == list(widths) and not host.memory.bytes.any()
     host.launched.clear()
@@ -123,6 +124,13 @@ def test_only_widths_built_at_load_are_taken(host):
     o, lse = part.attend(**step(16))
     assert (o.shape, o.dtype, lse.shape, lse.dtype) == ((16, 96, 512), torch.bfloat16, (16, 96), torch.float32)
     assert [rows for rows, _ in host.launched] == [16]
+
+
+def test_the_two_pass_widths_are_off_by_default(host):
+    """Their order of summation is another one, which the quality run of the narrower steps says nothing about."""
+    one_pass = {rows for rows in range(1, sp.MAX_ROWS + 1) if sp.SparsePartialBuild(rows=rows).runs == 5}
+    assert set(host.served_widths(range(1, 65), 1)) == one_pass == set(range(1, 25))
+    assert host.served_widths(range(1, 65), 6, most=30) == (6, 12, 18, 24, 30)
 
 
 def test_another_kv_or_slot_layout_goes_back_to_sglang_and_says_so(host, caplog):

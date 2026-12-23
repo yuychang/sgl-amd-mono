@@ -3,6 +3,7 @@
 serves, its build, and what SGLang's DSA backend calls in place of its three launches."""
 
 import logging
+import os
 from typing import Optional
 
 import torch
@@ -12,10 +13,16 @@ from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial as sp
 
 logger = logging.getLogger(__name__)
 
+# SGLANG_AMD_MONO_K31_ATTENTION_ROWS: the widest step that takes the launch. Up to 24 rows a row's keys are summed in one
+# pass; the wider builds take two passes, another order of summation, and are off until their own quality run has passed.
+SERVED_ROWS = int(os.environ.get("SGLANG_AMD_MONO_K31_ATTENTION_ROWS", "24"))
 
-def served_widths(widths, tokens: int) -> tuple[int, ...]:
-    """The routed widths a verify step of ``tokens`` rows a request has and the kernel takes."""
-    return tuple(sorted({w for w in widths if w % tokens == 0 and sp.supported(w)}))
+
+def served_widths(widths, tokens: int, most: int = SERVED_ROWS) -> tuple[int, ...]:
+    """The routed widths a verify step of ``tokens`` rows a request has, up to ``most``, and the kernel takes."""
+    return tuple(
+        sorted({w for w in widths if w % tokens == 0 and w <= most and sp.supported(w)})
+    )
 
 
 class SparsePartial:
