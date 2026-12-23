@@ -242,3 +242,23 @@ def test_the_four_layer_launch_is_off_by_default():
     from sgl_amd_mono.kimi_k3 import spec
 
     assert not spec.FOUR_LAYERS and spec._Built.runs == {}
+
+
+def test_a_server_with_wide_launches_keeps_the_narrow_builds_runs():
+    """C4 to C32: steps of more rows take the wide launches, one-request steps the narrow build with its runs."""
+    from sgl_amd_mono.kimi_k3 import spec as k3
+
+    narrow = k3._Built.__new__(k3._Built)
+    narrow.runs, narrow._by_width, narrow._k1_by_width = {8: "runs"}, {8: "layers"}, {8: "batch"}
+    narrow.lm = None  # read by the shim
+    built = k3._WideBuilt(narrow, None)
+    assert built.runs is narrow.runs and built._by_width is narrow._by_width and k3._WideBuilt._layer is k3._Built._layer
+
+
+def test_only_the_widths_built_with_the_seam_get_runs():
+    """A server that captures several batch sizes builds rows 1 to 8; the seam and the runs are the 8-row step's alone."""
+    from sgl_amd_mono.kimi_k3.gfx950 import kda_run_host as host
+
+    assert len(host.runs_of(packed_layers(rows=8))) == 22
+    assert not any(host.runs_of(packed_layers(rows=n, seam=False)) for n in (1, 2, 4, 6, 7))
+
