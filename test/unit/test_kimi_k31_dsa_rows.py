@@ -90,7 +90,7 @@ def world(monkeypatch):
     put(triton_sparse_mla, "triton_sparse_mla_fwd", _attend)
     put(memory_pool, "KVWriteLoc", SimpleNamespace(for_layer=lambda b, layer: b.loc))
     query = fp4_index_hip.Fp4IndexQuery
-    put(dsa_indexer_hip, "fp4_prefill_q", lambda i, q, x: (query(q, q), F.linear(x, w.wh)[:, None]))  # fmt: skip
+    put(dsa_indexer_hip, "fp4_prefill_q", lambda i, q, x: (query(q[:, None], q), F.linear(x, w.wh)[:, None]))  # fmt: skip
 
     def store(layer, loc, k_nope, k_rope):
         assert k_nope.shape == (TOKENS, 1, 8) and k_rope.shape == (TOKENS, 1, 2)
@@ -124,7 +124,7 @@ def _attention(w, rank):
     def search(batch, layer, q, weights, metadata, topk_result):
         lo, hi = metadata.attn_metadata.shard_q_bounds[rank : rank + 2]
         assert (lo, hi) == (first, first + valid) and len(q.payload) == TOKENS
-        score = (q[lo:hi].payload * weights[lo:hi, 0]).sum(1, keepdim=True)
+        score = (q[lo:hi].payload[:, 0] * weights[lo:hi, 0]).sum(1, keepdim=True)
         found = (torch.arange(CONTEXT) * (score * 9).round()).cos().topk(TOPK).indices
         topk_result.fill_(-7)[lo:hi] = found.int()
         return topk_result
@@ -163,6 +163,79 @@ def test_a_ranks_rows_are_those_of_the_whole_layer(world, rank):
     assert loc == "there" and torch.allclose(kv, torch.cat([k, kr], -1))
     assert torch.allclose(world.stored["index"], F.linear(world.x, world.wk))
     assert world.metadata.shard_q_bounds is None
+
+
+@pytest.mark.parametrize("budget_rows", (100, 2))
+def test_sglangs_own_search_stays_within_the_ranks_rows(world, monkeypatch, budget_rows):  # fmt: skip
+    """SGLang's ``_get_topk_ragged`` itself, over the scores of a rank's rows, all at once and two at a time."""
+    from sglang.kernels.ops.attention.dsa import fp4_index_hip
+    from sglang.srt.layers.attention.dsa import dsa_indexer as si
+    from sglang.srt.layers.attention.dsa import dsa_indexer_hip as hip
+
+    rank, scored = 3, []
+    attention, mine = _attention(world, rank)
+    own = si.Indexer.__new__(si.Indexer)
+    torch.nn.Module.__init__(own)
+    for name, value in dict(
+        index_topk=TOPK,
+        fp4_index_k=True,
+        linear_gate=None,
+        sampled_prefill_topk=None,
+        dsa_enable_prefill_cp=False,
+        logits_with_pp_recv=False,
+        _get_mqa_logits_budget_bytes=lambda index: budget_rows * CONTEXT * 4,
+        _mask_init_and_local_tokens=lambda logits, lengths, ks: logits,
+    ).items():
+        object.__setattr__(own, name, value)
+
+    def scores(indexer, q, weights, keys, ks, ke, metadata, ks_cpu):
+        scored.extend(ks.tolist())
+        found = (q.payload[:, 0] * weights).sum(1, keepdim=True)
+        return (torch.arange(CONTEXT) * (found * 9).round()).cos()
+
+    keys = SimpleNamespace(num_keys=CONTEXT)
+    put = lambda owner, name, f: monkeypatch.setattr(owner, name, f, raising=False)  # noqa: E731
+    put(si, "dsa_indexer_hip", hip)
+    put(hip, "fp4_dcp_gather_index_k", lambda *a: keys)
+    put(hip, "ragged_mqa_logits", scores)
+    put(si, "mqa_logits_should_chunk", lambda num_rows, num_cols, get_budget_bytes, rocm: (budget_rows < 9, get_budget_bytes()))  # fmt: skip
+    for flag in ("_is_hip", "_is_gfx95_supported", "_use_aiter_gfx95", "_use_aiter_preshuffle"):  # fmt: skip
+        put(si, flag, True)
+    pool = SimpleNamespace(index_page_size=64)
+    put(si, "get_token_to_kv_pool", lambda: pool)
+    tp = SimpleNamespace(rank_in_group=rank)
+    put(si, "get_parallel", lambda: SimpleNamespace(attn_tp_group=tp))
+    put(fp4_index_hip.Fp4IndexQuery, "device", SimpleNamespace(index=0))
+    row = torch.arange(TOKENS)
+    world.metadata.topk_indices_offset = row
+    metadata = SimpleNamespace(
+        attn_metadata=world.metadata,
+        dcp_size=1,
+        force_unfused_topk=False,
+        get_logical_page_table=lambda: torch.zeros(1, 1),
+        get_indexer_kvcache_range=lambda: (row, row),
+        get_indexer_kvcache_start_cpu=lambda: row,
+        get_indexer_seq_len_cpu=lambda: torch.tensor([CONTEXT]),
+        get_seqlens_expanded=lambda: row,
+        get_token_to_batch_idx=lambda: row,
+        topk_transform=lambda logits, k, **kw: logits.topk(k).indices.int(),
+    )
+    world.backend.get_indexer_metadata = lambda i, b: metadata
+    attention.attn.indexer._get_topk_ragged = own._get_topk_ragged
+    mode = SimpleNamespace(
+        is_extend_without_speculative=lambda: True,
+        is_context_parallel_extend=lambda: False,
+    )
+    batch = SimpleNamespace(
+        loc="there",
+        forward_mode=mode,
+        seq_lens_cpu=torch.tensor([CONTEXT]),
+        extend_seq_lens_cpu=[TOKENS],
+        attn_cp_metadata=None,
+    )
+    out = attention.attend(world.x[mine], TOKENS, batch)
+    assert torch.allclose(out, world.every_row()[mine], atol=1e-5)
+    assert scored == list(range(mine.start, mine.stop))
 
 
 def test_rows_of_another_count_are_refused(world):
