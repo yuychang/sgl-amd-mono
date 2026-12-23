@@ -97,6 +97,6 @@ def test_our_own_experts_need_no_sort_support_in_aiter(monkeypatch):
         monkeypatch.setenv(f"SGLANG_AMD_MONO_K31_WIDE_{name}", "1")
     monkeypatch.setattr(presort, "sort_kind", lambda: "sgl")
     monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_OPT", str(OPT_EXPERTS))
-    assert [wide._launch_sort(b) for b in (8, 12, 32)] == ["sgl", "aux16", "aux16"]
+    assert [wide._launch_sort(b) for b in (12, 16, 32)] == ["sgl", "aux16", "aux16"]
     monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_OPT", "0")
-    assert [wide._launch_sort(b) for b in (8, 12, 32)] == ["sgl", "sgl", "sgl"]
+    assert [wide._launch_sort(b) for b in (12, 16, 32)] == ["sgl", "sgl", "sgl"]

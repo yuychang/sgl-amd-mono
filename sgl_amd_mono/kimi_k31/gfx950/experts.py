@@ -210,8 +210,7 @@ def build(group, ahead, sources=SOURCES):
 
 
 TOPK = 16
-# two requests of 6 tokens; one request's steps run on kimi_k3's narrow launches
-MIN_ROWS, MAX_ROWS = 12, 288
+MIN_ROWS, MAX_ROWS = 16, 288
 
 
 class Buffers(msgspec.Struct, frozen=True):
