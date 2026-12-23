@@ -35,6 +35,9 @@ SGLANG_READS = {
         "step_vocab_limit",
         "vocab_shard",
     ),
+    "srt/runtime_context.py": ("get_exec",),
+    "srt/arg_groups/fields/exec_.py": ("cuda_graph_config",),
+    "srt/model_executor/cuda_graph_config.py": ("decode", "bs"),
     "srt/speculative/dspark_components/dspark_draft_sampler.py": ("DsparkDraftSampler",),
 }
 
