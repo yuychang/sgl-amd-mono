@@ -71,6 +71,14 @@ def refusal(model, rank: int, *, gamma, greedy_draft, sharded_accept, estimator)
     return None
 
 
+def _capture_sizes() -> frozenset[int]:
+    """The batch sizes this server captures a decode or verify graph for."""
+    from sglang.srt.runtime_context import get_exec
+
+    graph = get_exec().graph.cuda_graph_config
+    return frozenset(graph.decode.bs or ()) if graph is not None else frozenset()
+
+
 def _agreed(why: Optional[str], group) -> Optional[str]:
     """The first rank's reason, or None where no rank has one."""
     whys = [None] * dist.get_world_size(group)
@@ -88,10 +96,14 @@ class MarkovWalk:
         "walks a tiled copy of the Markov head made at startup."
     )
 
-    def __init__(self, head, *, gamma, max_bs, noise, rank, group, deadline_s) -> None:
+    def __init__(
+        self, head, *, gamma, max_bs, noise, rank, group, deadline_s, capture_sizes=frozenset()
+    ) -> None:
         device = head.markov_w1.weight.device
         self.gamma, self.max_bs = gamma, min(max_bs, dm.MAX_ROWS)
         self.noise, self.rank = noise, rank
+        self.uncaptured = {bs for bs in capture_sizes if self.supports(bs)}
+        self.captured: set[int] = set()
         self.w1 = head.markov_w1.weight.detach()
         self.w2 = tile_bf16(head.markov_w2.weight.detach()[head._w2_rows])
         self.local = PeerBuffer(dm.local_bytes(), group, rank, 1, device)
@@ -131,7 +143,20 @@ class MarkovWalk:
             epoch=self.epoch,
         )  # fmt: skip
         self.noise.offset.add_(1)
+        self._report_capture(bs)
         return tokens
+
+    def _report_capture(self, bs: int) -> None:
+        if bs not in self.uncaptured or not torch.cuda.is_current_stream_capturing():
+            return
+        self.uncaptured.remove(bs)
+        self.captured.add(bs)
+        if not self.uncaptured:
+            logger.info(
+                "monokernel: every draft graph is captured; the Markov block is one launch at "
+                "batch sizes %s",
+                sorted(self.captured),
+            )
 
 
 def walker_factory(model, *, rank, group, deadline_s):
@@ -149,7 +174,7 @@ def walker_factory(model, *, rank, group, deadline_s):
             return None
         walk = MarkovWalk(
             model.markov_head, gamma=gamma, max_bs=max_bs, noise=noise, rank=rank, group=group,
-            deadline_s=deadline_s,
+            deadline_s=deadline_s, capture_sizes=_capture_sizes(),
         )  # fmt: skip
         logger.info(
             "monokernel: the draft's Markov block runs its %d steps in one launch, up to %d "

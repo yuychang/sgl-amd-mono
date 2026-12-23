@@ -77,6 +77,7 @@ def test_a_walk_launches_once_and_advances_the_noise(monkeypatch):
     walk.__dict__.update(
         builds=[dm.MarkovBuild(rows=r, steps=7) for r in (1, 2, 3)], max_bs=3, noise=noise, rank=2,
         w1=None, w2=None, local=peer, exchange=peer, epoch=torch.zeros(8, dtype=torch.int32),
+        uncaptured={3}, captured=set(),
     )  # fmt: skip
     ids = torch.arange(21).view(3, 7)
     out = torch.zeros(21, dtype=torch.int64)
@@ -89,3 +90,20 @@ def test_a_walk_launches_once_and_advances_the_noise(monkeypatch):
     assert kw["anchor"].stride(0) == 7 and kw["vocab_start"] == 2 * dm.WIDTH
     assert noise.offset.item() == 1 and walk.epoch[0].item() == 1
     assert walk.supports(3) and not walk.supports(4)
+
+
+def test_the_captured_batch_sizes_are_reported_once(caplog, monkeypatch):
+    walk = object.__new__(host.MarkovWalk)
+    walk.uncaptured, walk.captured = {1, 2, 4}, set()
+    capturing = False
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    with caplog.at_level("INFO", logger=host.logger.name):
+        walk._report_capture(1)  # a warm-up run is no captured graph
+        capturing = True
+        for bs in (4, 2, 2, 60):
+            walk._report_capture(bs)
+        assert not caplog.records
+        for bs in (1, 1):
+            walk._report_capture(bs)
+    (record,) = caplog.records
+    assert record.getMessage().endswith("the Markov block is one launch at batch sizes [1, 2, 4]")

@@ -384,6 +384,7 @@ SGLANG_READS = {
         "hidden_states",
     ),
     "srt/runtime_context.py": (
+        "get_exec",
         "get_parallel",
         "get_spec",
         "tp_size",
@@ -1051,8 +1052,11 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return reasons
 
 
-def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Tensor:
-    """Run ``DFlashAttention`` up to (excluding) ``o_proj``, returning local ``[m, KO]``."""
+def _attn_pre_o_proj(
+    attn, positions, hidden_states, forward_batch
+) -> tuple[torch.Tensor, bool]:
+    """Run ``DFlashAttention`` up to (excluding) ``o_proj``: its local ``[m, KO]``, and
+    whether the norm kernel stored K and V."""
     qkv, _ = attn.qkv_proj(hidden_states)
     kv_store = None
     if attn.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
@@ -1097,7 +1101,7 @@ def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Ten
         q, k = attn.rotary_emb(positions, q, k)
     save = attn.save_kv_cache and kv_store is None
     kwargs = {} if save else {"save_kv_cache": False}
-    return attn.attn(q, k, v, forward_batch, **kwargs)
+    return attn.attn(q, k, v, forward_batch, **kwargs), kv_store is not None
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -1350,25 +1354,32 @@ class _Draft:
         self.runner = runner
         self._layers = tuple(model.layers) if layers is None else tuple(layers)
         self._reported_keys = set()
+        self._kv_stores: dict[int, int] = {}
+        self._all_captured = False
 
-    def _report_capture(self, key, forward_batch):
-        if not torch.cuda.is_current_stream_capturing() or key in self._reported_keys:
+    def _report_capture(self, key, kv_stores: int):
+        if not torch.cuda.is_current_stream_capturing():
             return
-        self._reported_keys.add(key)
-        attns = [layer.self_attn for layer in self._layers]
+        if key not in self._reported_keys:
+            self._reported_keys.add(key)
+            logger.info(
+                "monokernel %s on gfx950 runs %s steps of batch size %d x %d tokens "
+                "in a captured graph",
+                SPEC.name,
+                key.forward_mode,
+                key.batch_size,
+                key.tokens_per_request,
+            )
+        self._kv_stores[key.batch_size] = kv_stores
+        captured = {size * key.tokens_per_request for size in self._kv_stores}
+        if self._all_captured or not set(self.runner.widths) <= captured:
+            return
+        self._all_captured = True
         logger.info(
-            "monokernel %s on gfx950 runs %s steps of batch size %d x %d tokens "
-            "in a captured graph; the norm kernel stores K and V in %d of %d layers",
-            SPEC.name,
-            key.forward_mode,
-            key.batch_size,
-            key.tokens_per_request,
-            sum(
-                hasattr(attn, "fused_kv_store")
-                and attn.fused_kv_store(forward_batch) is not None
-                for attn in attns
-            ),
-            len(attns),
+            "monokernel: every draft graph is captured; of %d layers, the norm kernel "
+            "stores K and V in (by batch size) %s",
+            len(self._layers),
+            dict(sorted(self._kv_stores.items())),
         )
 
     def forward(self, plan, *args, **kwargs):
@@ -1440,13 +1451,15 @@ class _Draft:
             res0 = _ensure_aligned_contiguous(input_embeds)
             hidden = self._layers[0].input_layernorm(res0)
             self.runner.begin_step()
+            kv_stores = 0
             for i, layer in enumerate(self._layers):
-                attn_out = _attn_pre_o_proj(
+                attn_out, stored = _attn_pre_o_proj(
                     layer.self_attn, positions, hidden, forward_batch
                 )
+                kv_stores += stored
                 hidden = self.runner.launch_layer(i, rows, attn_out, res0, stream)
             hidden = self.model.output_adapter(hidden)
-            self._report_capture(plan_key, forward_batch)
+            self._report_capture(plan_key, kv_stores)
         return LogitsProcessorOutput(
             next_token_logits=None,
             hidden_states=hidden,

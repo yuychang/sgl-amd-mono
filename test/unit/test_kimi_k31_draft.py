@@ -643,13 +643,13 @@ def test_model_disable_reasons_gpu():
             "sglang.srt.models.dflash.apply_qk_norm",
             side_effect=lambda q, k, *a, **kw: (q, k),
         ):
-            pre_out = draft._attn_pre_o_proj(
+            pre_out, stored = draft._attn_pre_o_proj(
                 attn0,
                 torch.arange(7, device=dev),
                 torch.zeros((7, dpm.H), dtype=torch.bfloat16, device=dev),
                 None,
             )
-        assert pre_out.shape == (7, dpm.KO)
+        assert pre_out.shape == (7, dpm.KO) and not stored
 
     with patch(
         "sglang.srt.runtime_context.get_parallel",
@@ -693,9 +693,9 @@ def test_attention_prefix_stores_k_and_v_once(fused, save_kv_cache):
     if fused is not None:
         attn.fused_kv_store = lambda forward_batch: store if fused else None
     with patch("sglang.kernels.ops.attention.table_qk_norm_rope.table_qk_norm_rope_", norm):
-        draft._attn_pre_o_proj(attn, None, None, None)
+        _, stored = draft._attn_pre_o_proj(attn, None, None, None)
 
-    assert seen["norm"]["q_out"] is seen["q"]
+    assert stored is bool(fused) and seen["norm"]["q_out"] is seen["q"]
     if fused:
         assert seen["norm"]["kv_store"] is store and "kv_out" not in seen["norm"]
         assert torch.equal(torch.cat([seen["k"], seen["v"]], 1), qkv[:, dpm.KO :])
@@ -705,6 +705,30 @@ def test_attention_prefix_stores_k_and_v_once(fused, save_kv_cache):
         assert all(a is b for a, b in zip(seen["norm"]["kv_out"], (seen["k"], seen["v"])))
     backend_stores = save_kv_cache and not fused
     assert seen["attention"] == ({} if backend_stores else {"save_kv_cache": False})
+
+
+def test_kv_stores_are_reported_once_every_size_is_captured(caplog):
+    """The last configured size prints the line, with each size's own count: a fallback shows."""
+    wrapped = object.__new__(draft._Draft)
+    wrapped.runner = SimpleNamespace(widths=frozenset({7, 14, 28}))
+    wrapped._layers = (None,) * 5
+    wrapped._reported_keys, wrapped._kv_stores = set(), {}
+    wrapped._all_captured = False
+    key = lambda size: SimpleNamespace(  # noqa: E731
+        batch_size=size, tokens_per_request=7, forward_mode="target_verify"
+    )
+    lines = lambda: [r.getMessage() for r in caplog.records if "every draft" in r.getMessage()]  # noqa: E731
+    with caplog.at_level("INFO", logger=draft.logger.name):
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            wrapped._report_capture(key(1), 5)  # a warm-up run is no captured graph
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            wrapped._report_capture(key(4), 5)
+            wrapped._report_capture(key(2), 0)
+            assert not lines()
+            wrapped._report_capture(key(1), 5)
+            wrapped._report_capture(key(1), 5)
+    (line,) = lines()
+    assert line.endswith("of 5 layers, the norm kernel stores K and V in (by batch size) {1: 5, 2: 0, 4: 5}")
 
 
 def test_fault_injection_does_not_reuse_the_serving_kernel():
@@ -966,7 +990,7 @@ def test_build_votes_and_draft_forward_routing():
 
     def _fake_attn_prefix(attn, pos, h, fb):
         grad_enabled.append(torch.is_grad_enabled())
-        return torch.zeros((h.shape[0], dpm.KO), dtype=torch.bfloat16, device=dev)
+        return torch.zeros((h.shape[0], dpm.KO), dtype=torch.bfloat16, device=dev), True
 
     with (
         patch.object(draft, "_attn_pre_o_proj", side_effect=_fake_attn_prefix),
@@ -986,7 +1010,6 @@ def test_build_votes_and_draft_forward_routing():
         assert len(calls) == 1 + draft.NUM_LAYERS
         report.assert_not_called()
         capturing.return_value = True
-        model.layers[0].self_attn.fused_kv_store = lambda forward_batch: object()
         wrapped.forward(None, None, pos7, None, input_embeds=x_ok)
         report.assert_not_called()
         model._embed_cast_dtype = torch.bfloat16
@@ -1003,9 +1026,9 @@ def test_build_votes_and_draft_forward_routing():
             (model.input_adapter, torch.bfloat16, False),
             (model.output_adapter, torch.bfloat16, False),
         ] * 2
-        report.assert_called_once()
-        key, stored = (draft.SPEC.name, "target_verify", 1, 7), (1, draft.NUM_LAYERS)
-        assert report.call_args.args[1:] == (*key, *stored)
+        routed, summary = report.call_args_list
+        assert routed.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
+        assert summary.args[1:] == (draft.NUM_LAYERS, {1: draft.NUM_LAYERS})
     assert out.next_token_logits is None
     assert torch.all(out.hidden_states == 5.0)
 
