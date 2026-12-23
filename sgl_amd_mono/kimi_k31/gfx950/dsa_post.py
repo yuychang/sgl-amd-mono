@@ -25,7 +25,7 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
-from sgl_amd_mono.common.sync import sreg
+from sgl_amd_mono.common.sync import Agrees, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
@@ -907,7 +907,7 @@ def dsa_post(
                     tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
                 )
                 if tid < rows:
-                    cf["poll"]([(hmark, m0 + tid, 1)])
+                    cf["poll"]([(hmark, m0 + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
                 gpu.barrier()
                 mma_tile(
                     tid,

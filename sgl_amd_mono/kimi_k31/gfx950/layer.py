@@ -30,7 +30,7 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
-from sgl_amd_mono.common.sync import sreg
+from sgl_amd_mono.common.sync import Agrees, sreg
 from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
@@ -189,7 +189,10 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
     r0 = m0 // L
     nr = (fx.min(m0 + bm, m) - 1) // L - r0 + 1
     for i in range(c["tid"], nr * nh, THREADS):
-        c["poll"]([(c["kdone"], (r0 + i // nh) * k1.NH + h0 + i % nh, 1)])
+        c["poll"](
+            [(c["kdone"], (r0 + i // nh) * k1.NH + h0 + i % nh, 1)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
     gpu.barrier()
 
 
@@ -1508,7 +1511,7 @@ def kda_layer(
                     tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
                 )
                 if tid < rows:
-                    cf["poll"]([(hmark, m0 + tid, 1)])
+                    cf["poll"]([(hmark, m0 + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
                 gpu.barrier()
                 mf._fine(cf, "d marks")
                 mma_tile(

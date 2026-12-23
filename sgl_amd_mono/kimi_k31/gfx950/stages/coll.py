@@ -47,7 +47,7 @@ from sgl_amd_mono.common.ops import (
     uniform,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import Mailbox, preg, shift
+from sgl_amd_mono.common.sync import Agrees, Mailbox, preg, shift
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
 SOURCES = kernel_sources(__name__)
@@ -122,7 +122,8 @@ def tag_reduce(c, m, sl, w0, nw, emit):
             [
                 (c["rs_own"], (src * m * sl + row * sl + 4 * q) // 2, 2)
                 for src in range(TP)
-            ]
+            ],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         emit(row, 4 * q, _pack(_sum8(got)))
 
@@ -132,7 +133,7 @@ def tag_take(c, m, h, y, w0, nw):
     """Poll the gathered [m, h] (ag region) and store it to ``y``."""
     r = rsrc(y)
     for it in range(w0, m * h // 4, nw):
-        w = c["poll"]([(c["ag_own"], 2 * it, 2)])[0]
+        w = c["poll"]([(c["ag_own"], 2 * it, 2)], wave_agrees=Agrees.OWN_ADDRESS)[0]
         bo.buffer_store(fx.Vector.from_elements(w, fx.Int32), r, 2 * it)
 
 
@@ -218,7 +219,10 @@ def _flag_signal(c, phase):
 def _flag_wait(c, phase):
     """Wait for every rank's (phase, CTA) flag."""
     if c["tid"] < TP:
-        c["poll"]([(c["fl_own"], (phase * TP + c["tid"]) * BLOCKS + c["bid"], 1)])
+        c["poll"](
+            [(c["fl_own"], (phase * TP + c["tid"]) * BLOCKS + c["bid"], 1)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
     gpu.barrier()
 
 

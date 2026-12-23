@@ -33,6 +33,7 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import WAVES
 
 LOG2E = 1.4426950408889634
+from sgl_amd_mono.common.sync import Agrees
 
 
 def scalars(nvb):
@@ -200,7 +201,8 @@ def attnres_row(
         for p in range_constexpr(8):
             c["put"](c["xs_of"](p), (rank * m + row) * nv + tid, mine)
         got = c["poll"](
-            [(c["xs_own"], (src * m + row) * nv + tid, 1) for src in range(8)]
+            [(c["xs_own"], (src * m + row) * nv + tid, 1) for src in range(8)],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         total = got[0][0].bitcast(fx.Float32)
         for src in range_constexpr(1, 8):

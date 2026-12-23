@@ -64,7 +64,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import Mailbox, sreg
+from sgl_amd_mono.common.sync import Agrees, Mailbox, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     COLS,
@@ -299,7 +299,7 @@ def load_x(c):
     """Every slice's x ready -> the bf16 x rows into LDS (rows padded)."""
     s, tid = c["S"], c["tid"]
     if tid < c.get("x_flags", NA):  # a flag a seam CTA
-        c["poll"]([(c["xrdy"], tid, 1)])
+        c["poll"]([(c["xrdy"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     words = s * HIDDEN // 8  # 16 B chunks
     row = HIDDEN + LDS_PAD
@@ -367,7 +367,7 @@ def load_x_direct(c):
     registers are full of weights still has every load out at once."""
     s, tid, wave = c["S"], c["tid"], c["wave"]
     if tid < c.get("x_flags", NA):
-        c["poll"]([(c["xrdy"], tid, 1)])
+        c["poll"]([(c["xrdy"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     unit, row = HIDDEN // 8, (HIDDEN + LDS_PAD) // 8  # 16 B units of a row, and of its padded LDS row
     n = s * row
@@ -679,7 +679,7 @@ def kda_front(c, k, req, h, ch):
         idx, dst = front_item(c, req, h, ch, tid + THREADS * r)
         specs.append((c["proj"], idx, 2))
         dsts.append(dst)
-    got = c["poll"](specs)
+    got = c["poll"](specs, wave_agrees=Agrees.OWN_ADDRESS)
     stamp(c["on"], c["tls"], tid, 8)
     for r in range_constexpr(per):
         if tid + THREADS * r < n:
@@ -908,7 +908,7 @@ def kda_norm(c, k, req, h, ch):
         e = tid % VCH
         # the head's 8 partials of token j, two a thread (a load a wave)
         q2 = 2 * (e % (NVCH // 2))
-        got = c["poll"]([(c["onrm"], ((req * NH + h) * L + j) * NVCH + q2, 2)])
+        got = c["poll"]([(c["onrm"], ((req * NH + h) * L + j) * NVCH + q2, 2)], wave_agrees=Agrees.OWN_ADDRESS)
         if e < NVCH // 2:
             fx.ptr_store(f32_of(got[0][0]), c["nrm"] + (j * NVCH + q2))
             fx.ptr_store(f32_of(got[0][1]), c["nrm"] + (j * NVCH + q2 + 1))

@@ -36,6 +36,7 @@ from sgl_amd_mono.common.ops import (
     uniform,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, first_task
+from sgl_amd_mono.common.sync import Agrees
 from sgl_amd_mono.kimi_k3.gfx950.attention.kda import (
     BETA_0,
     CONV_W,
@@ -208,7 +209,10 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
             bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
         )
         win = [ld_bf(cs, co + (acc_idx + j) * cs_tok) for j in range(CONV_W - 1)]
-        xs = c["poll"]([(c["proj"], (req * L + j) * NPROJ + chan, 1) for j in range(L)])
+        xs = c["poll"](
+            [(c["proj"], (req * L + j) * NPROJ + chan, 1) for j in range(L)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
         xv = [f32_of(xs[j][0]) for j in range(L)]
         seq = win + xv
         w_row = uniform(ld_i32(a["win_row"], req))
@@ -245,13 +249,19 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
     n_fa = L * HD
     for i in range_constexpr((n_fa + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, n_fa - 1)
-        got = c["poll"]([(c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1)])
+        got = c["poll"](
+            [(c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
         if tid + THREADS * i < n_fa:
             fx.ptr_store(f32_of(got[0][0]), fa_l + e)
     if tid < L:
         b = sigmoid(
             f32_of(
-                c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)])[0][0]
+                c["poll"](
+                    [(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)],
+                    wave_agrees=Agrees.OWN_ADDRESS,
+                )[0][0]
             )
         )
         fx.ptr_store(b, beta + tid)
@@ -362,7 +372,8 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
             [
                 (c["proj"], (req * L + j) * NPROJ + G2_0 + h * HD + lane + 64 * u, 1)
                 for u in range(2)
-            ]
+            ],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         if wave + WAVES * jj < L:
             on_w, core_out = a["on_w"], rsrc(a["core_out"])

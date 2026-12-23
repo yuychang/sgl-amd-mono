@@ -71,7 +71,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import Mailbox, sreg
+from sgl_amd_mono.common.sync import Agrees, Mailbox, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, LDS_PAD, NA, ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
@@ -196,7 +196,7 @@ def load_x(c):
     """Every slice's x ready -> the bf16 x rows into LDS (rows padded)."""
     s, tid = c["S"], c["tid"]
     if tid < NA:
-        c["poll"]([(c["xrdy"], tid, 1)])
+        c["poll"]([(c["xrdy"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     stamp(c["on"], c["tls"], tid, 1)  # a stage-1 CTA: x seen
     gemv.rows_to_lds(tid, c["xbuf"], HIDDEN, s, c["xl"], HIDDEN + LDS_PAD, CM_DEV)
@@ -306,7 +306,8 @@ def load_qlora(c):
     n = G_Q * s
     per = (n + THREADS - 1) // THREADS
     got = c["poll"](
-        [(c["ss"], fx.min(tid + THREADS * i, n - 1), 1) for i in range(per)]
+        [(c["ss"], fx.min(tid + THREADS * i, n - 1), 1) for i in range(per)],
+        wave_agrees=Agrees.OWN_ADDRESS,
     )
     for i in range_constexpr(per):
         e = tid + THREADS * i
@@ -426,7 +427,10 @@ def stage3(c, task, ops):
     h = task // 4
     blk = task % 4
     w0 = fx.Int32(0)
-    c["poll"]([(c["qrdy"], h * (QHD // ROWS) + tid % (QN // ROWS), 1)])
+    c["poll"](
+        [(c["qrdy"], h * (QHD // ROWS) + tid % (QN // ROWS), 1)],
+        wave_agrees=Agrees.OWN_ADDRESS,
+    )
     gpu.barrier()
     gemv.rows_to_lds(
         tid, a["q"], QN, s, c["xl"], QN + LDS_PAD, CM_DEV, ldk=QB, k0=h * QHD
@@ -454,7 +458,9 @@ def stage_kv(c):
     s, tid, red = c["S"], c["tid"], c["red"]
     a = c["args"]
     n = G_KV * s
-    got = c["poll"]([(c["ss"], G_Q * s + fx.min(tid, n - 1), 1)])
+    got = c["poll"](
+        [(c["ss"], G_Q * s + fx.min(tid, n - 1), 1)], wave_agrees=Agrees.OWN_ADDRESS
+    )
     if tid < n:
         fx.ptr_store(f32_of(got[0][0]), red + tid)
     gpu.barrier()

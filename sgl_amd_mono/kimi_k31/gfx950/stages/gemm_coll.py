@@ -39,7 +39,7 @@ from sgl_amd_mono.common.ops import (
     rsrc,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import _spin
+from sgl_amd_mono.common.sync import Agrees, _spin
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
@@ -87,7 +87,11 @@ def _arrive_all(tid, cnt, tile, ks, slot, stride=1):
         )
         old = fx.llvm.atomic_add(ptr, fx.Int32(1), syncscope="agent")
         target = (old // ks + 1) * ks
-        _spin(lambda: ld_i32(cnt, tile * stride, CM_DEV), lambda v: (v - target) < 0)
+        _spin(
+            lambda: ld_i32(cnt, tile * stride, CM_DEV),
+            lambda v: (v - target) < 0,
+            wave_agrees=Agrees.ONE_LANE,
+        )
     gpu.barrier()
 
 
@@ -273,7 +277,9 @@ def _reduce_flag(c, m, sl, rb, bn, y):
     tid = c["tid"]
     for piece in range(c["bid"], npieces, BLOCKS):
         if tid < TP:
-            c["poll"]([(c["fl_own"], tid * BLOCKS + piece, 1)])
+            c["poll"](
+                [(c["fl_own"], tid * BLOCKS + piece, 1)], wave_agrees=Agrees.OWN_ADDRESS
+            )
         gpu.barrier()
         band, cj = piece // ct, piece % ct
         for u in range(tid, rb * q8, THREADS):
@@ -533,7 +539,7 @@ def _ag_push(c, xs, m, sl, cnt):
 def _ag_wait(c, j0, nown):
     """Wait for the flags of owners j0 .. j0 + nown (their slices have landed here)."""
     if c["tid"] < nown:
-        c["poll"]([(c["fl_own"], j0 + c["tid"], 1)])
+        c["poll"]([(c["fl_own"], j0 + c["tid"], 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
 
 

@@ -47,7 +47,7 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
-from sgl_amd_mono.common.sync import sreg
+from sgl_amd_mono.common.sync import Agrees, sreg
 from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
@@ -414,7 +414,7 @@ def _lred(c, row, m, shs, wn=None):
     rank = c["rank"]
     lane = tid % 64
     if tid < TP:
-        c["poll"]([(c["rsf_own"], tid * m + row, 1)])
+        c["poll"]([(c["rsf_own"], tid * m + row, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     if tid < 64:
         live = tid < LSL // 8
@@ -478,7 +478,10 @@ def _rows_wait(c, flags, m0, bm, m, j0, nown):
     owners j0 .. j0 + nown."""
     rows = fx.min(m0 + bm, m) - m0
     for i in range(c["tid"], rows * nown, THREADS):
-        c["poll"]([(c[flags], (j0 + i % nown) * m + m0 + i // nown, 1)])
+        c["poll"](
+            [(c[flags], (j0 + i % nown) * m + m0 + i // nown, 1)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
     gpu.barrier()
 
 
@@ -487,7 +490,10 @@ def _row_rms(c, m0, bm, m, eps, rmsl):
     """rsqrt(mean square) of the gathered latent rows m0 .. m0 + bm -> LDS."""
     tid = c["tid"]
     if tid < fx.min(bm, m - m0):
-        got = c["poll"]([(c["lss_own"], src * m + m0 + tid, 1) for src in range(TP)])
+        got = c["poll"](
+            [(c["lss_own"], src * m + m0 + tid, 1) for src in range(TP)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
         tot = got[0][0].bitcast(fx.Float32)
         for src in range_constexpr(1, TP):
             tot = tot + got[src][0].bitcast(fx.Float32)
@@ -604,7 +610,9 @@ def _seam(
     tid = c["tid"]
     if const_expr(wait):
         if tid < ct:
-            c["poll"]([(pdone, (row // rb) * ct + tid, 1)])
+            c["poll"](
+                [(pdone, (row // rb) * ct + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS
+            )
         gpu.barrier()
     rank = c["rank"]
     ags = [c["ag_of"](p) for p in range(TP)]
@@ -678,7 +686,7 @@ def capture_row(c, row, m, cap_out, cap_ld):
     ``cap_ld`` elements, e.g. a column block of the packed aux buffer)."""
     tid = c["tid"]
     if tid < TP:
-        c["poll"]([(c["capf_own"], tid * m + row, 1)])
+        c["poll"]([(c["capf_own"], tid * m + row, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     for u in range(tid, H // 8, THREADS):
         v = fx.Vector(
