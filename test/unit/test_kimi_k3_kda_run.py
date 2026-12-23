@@ -76,3 +76,44 @@ def test_early_in_proj_covers_every_row_group_off_the_seam(seam):
     held = [2 * (b - seam.ctas) + j for b in range(seam.ctas, kr.BLOCKS) for j in range(2) if 2 * (b - seam.ctas) < kda.GEMV_TASKS]
     assert sorted(g for g in held if g < kda.GEMV_TASKS) == list(range(kda.GEMV_TASKS))
     assert kr.supported(key(ahead=6)) and not kr.supported(key(ahead=kda.PER_WAVE + 1))
+
+
+# ---------------------------------------------------------------- a run that starts with a DSA layer's K2
+def headed(writes=False, **kw):
+    k = key(4)
+    k2_key = msgspec.structs.replace(k.k2, opt=k.k2.opt | k2.OPT_QUARTERS)
+    return msgspec.structs.replace(k, **(dict(k2=k2_key, head=True, writes=writes, x_direct=True, loads_done=True) | kw))
+
+
+def test_headed_runs_keep_the_seams_c1_ships():
+    assert kr.supported(headed()) and kr.supported(headed(writes=True))
+    assert not kr.supported(headed(k2=key(4).k2))  # K2's seam has four CTAs a row
+    assert not kr.supported(headed(seam="quarters")) and not kr.supported(headed(ahead=6)) and not kr.supported(headed(hold=True))
+    assert not kr.supported(msgspec.structs.replace(key(4), writes=True))  # a bank write only behind a DSA layer
+    shallow = kda.KdaPreBuild(tokens=8, qlen=8, nblocks=1, delta=False, state_len=11, ring=True, wfmt=kda.W_BF16_TILED)
+    assert not kr.supported(headed(writes=True, k1=shallow, k2=msgspec.structs.replace(headed().k2, nblocks=1)))
+
+
+def test_headed_table_holds_nothing_of_a_step():
+    layers = [(None, fake_layer()[1]), *(fake_layer() for _ in range(3))]
+    pair = [torch.zeros(8, HIDDEN, dtype=BF) for _ in range(2)]
+    blocks = torch.zeros(8, 8, HIDDEN, dtype=BF)
+    rows = kr.table_rows(headed(), layers, prefixes=pair, blocks=blocks)
+    at = lambda i, name: rows[i][kr.FIELDS.index(name)]  # noqa: E731
+    assert all(at(i, "blocks") == at(i, "out") == at(i, "st_idx") == 0 for i in range(4))
+    assert at(0, "k_prefix") == at(0, "prefix_in") == at(0, "w_in") == at(0, "ring_k") == 0
+    for i in range(4):
+        assert at(i, "prefix") == pair[i % 2].data_ptr() and at(i, "w_o") == layers[i][1]["w_o"].data_ptr()
+        assert (at(i, "blk_sm"), at(i, "blk_sr")) == (blocks.stride(0), blocks.stride(1))
+    for i in range(1, 4):
+        assert at(i, "k_prefix") == pair[(i - 1) % 2].data_ptr() and at(i, "st_stride") == 8
+        assert at(i, "num_acc") == layers[i][0]["num_acc"].data_ptr()
+
+
+def test_the_kernel_takes_its_arguments_in_the_readers_order():
+    from sgl_amd_mono.common.ops import KernArgs
+
+    offs = KernArgs([(n, 8) for n in ("epoch", "scratch", "peers", "table", "tl", *kr.GIVEN)] + [("rank", 4), ("layer", 4)]).offs
+    source = __import__("inspect").getsource(kr.build)
+    names = source[source.index("def kda_run(") :].split(")", 1)[0].replace("\n", " ").split("(", 1)[1]
+    assert [a.split(":")[0].strip() for a in names.split(",") if ":" in a] == list(offs)
