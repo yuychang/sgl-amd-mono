@@ -29,7 +29,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 
-# SGLANG_AMD_MONO_K31_DCP8=topk,tail: at DCP8, these launches of gfx950/dcp8 in place of SGLang's. Off until served.
+# SGLANG_AMD_MONO_K31_DCP8=front,topk,tail: at DCP8, these launches of gfx950/dcp8 in place of SGLang's. Off until served.
 DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
 
 SGLANG_READS = {
@@ -137,7 +137,7 @@ def _install_dcp8(model, runner, widths) -> None:
         for layer in k3._backbone(model).layers
         if not k1_mod._is_kda_layer(layer)
     ]
-    unknown = set(DCP8) - {"topk", "tail"}
+    unknown = set(DCP8) - {"front", "topk", "tail"}
     why = f"no launch {sorted(unknown)}" if unknown else None
     why = why or host.refusal(
         attentions,
