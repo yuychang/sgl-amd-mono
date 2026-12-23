@@ -364,6 +364,23 @@ def _bin_of(c, u, idx, win):
     return inside.select(fx.Int32(b), fx.Int32(-1))
 
 
+def _fill_down(words, last):
+    """Each zero word takes the next one's value, the last ``last``."""
+    out = list(words)
+    for i in range_constexpr(len(out)):
+        j = len(out) - 1 - i
+        last = (out[j] == 0).select(last, out[j])
+        out[j] = last
+    return out
+
+
+def _pick(values, i):
+    v = values[0]
+    for k in range_constexpr(1, len(values)):
+        v = (i == k).select(values[k], v)
+    return v
+
+
 @flyc.jit
 def stage_stairs(c, tag):
     """Each active row's staircase from its bins, to every rank."""
@@ -380,16 +397,26 @@ def stage_stairs(c, tag):
         before = _bit_length(run)
         run = run + counts[q]
         after = _bit_length(run)
-        if after != before:
-            for j in range_constexpr(SLOTS):
-                if (before <= j) & (j < after):
-                    fx.ptr_store(((top - q) << COUNT_BITS) | run, st + j)
+        if const_expr(c["one_store"]):
+            # the slots before .. after - 1 all take this bin: stored in the last, read down
+            # below. A store a slot under its own condition is 192 of them, which no wave skips
+            if after != before:
+                fx.ptr_store(((top - q) << COUNT_BITS) | run, st + (after - 1))
+        else:
+            if after != before:
+                for j in range_constexpr(SLOTS):
+                    if (before <= j) & (j < after):
+                        fx.ptr_store(((top - q) << COUNT_BITS) | run, st + j)
     _lds_barrier()
     active = _window(c)[0]
     if active & (rt < STAIR_QUADS):
-        words = [fx.ptr_load(st + (rt * 3 + e)) for e in range(3)]
         # a power the leaf does not reach: all its keys, at the bottom bin
-        words = [(w == 0).select(total, w) for w in words]
+        if const_expr(c["one_store"]):
+            slots = _fill_down([fx.ptr_load(st + j) for j in range(SLOTS)], total)
+            words = [_pick(slots[e::3], rt) for e in range(3)]
+        else:
+            words = [fx.ptr_load(st + (rt * 3 + e)) for e in range(3)]
+            words = [(w == 0).select(total, w) for w in words]
         at = ((c["s0"] + r) * c["leaves"] + c["leaf"]) * STAIR_QUADS + rt
         _push_quad(c, "stairs", at, words, tag)
 
@@ -797,7 +824,7 @@ def context(
         "hist_words": ip.hist_words(key), "ends": ends, "on": on, "tls": tls,
         "own": load_ptr64(exchange, rank), "bases": peer_bases(exchange, RANKS),
         "at": {n: fx.Int64(o) for n, (o, _) in ip.region_layout(key).items()},
-        "positions": positions, "tag": tag, **lds, "args": args,
+        "positions": positions, "tag": tag, "one_store": key.one_store, **lds, "args": args,
     }  # fmt: skip
     return c, tag
 
@@ -824,6 +851,7 @@ def build(key: IndexSplitBuild):
 
     keyed = (*key_tuple(key, SOURCES), ("flags", flags))
     name = f"k3_mono_index_split_s{key.rows}_p{key.pages}_t{int(key.timeline)}"
+    name += "_st" if key.one_store else ""
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def index_split(
