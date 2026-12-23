@@ -65,6 +65,7 @@ def test_other_inputs_are_sglangs(launched):
         torch.zeros(2, 7176, dtype=BF)[:, 4:7172],
         torch.zeros(7168, 2, dtype=BF).T,
         torch.zeros(2, 3584, dtype=BF),
+        torch.zeros(145, 7168, dtype=BF),  # a prefill, slower here
     ):
         assert rmsnorm.rms_norm(norm, x) is None
     assert not launched

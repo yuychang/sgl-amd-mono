@@ -15,6 +15,8 @@ ARCH = "gfx950:sramecc+:xnack-"
 # The attribute SGLang looks up on an RMSNorm. Not in SGLANG_READS: an SGLang without it is refused (``refusal``).
 HOOK = "_mono_rms_norm"
 WIDTHS = (3584, 7168)
+# the widest decode step; at a prefill's 4096 rows this kernel takes 1.5 times aiter's
+MAX_ROWS = 144
 SGLANG_READS = {
     "srt/layers/layernorm.py": ("RMSNorm", "forward_aiter", "variance_epsilon"),
 }
@@ -35,13 +37,14 @@ def _takes(norm) -> bool:
 
 
 def rms_norm(norm, x: torch.Tensor) -> Optional[torch.Tensor]:
-    """``norm`` of [rows, width] bf16 ``x``, or None to leave it to SGLang."""
+    """``norm`` of a decode step's [rows, width] bf16 ``x``, or None to leave it to SGLang."""
     w = norm.weight
     if (
         not _takes(norm)
         or x.dtype != torch.bfloat16
         or x.dim() != 2
         or x.shape[1] != w.shape[0]
+        or x.shape[0] > MAX_ROWS
         or x.stride(1) != 1
         or x.stride(0) % 8
         or x.data_ptr() % 16

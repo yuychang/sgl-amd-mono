@@ -6,7 +6,7 @@ import torch
 
 BF = torch.bfloat16
 PATTERN = -7.25
-ROWS = (1, 6, 8, 48, 66, 144, 384, 4096)
+ROWS = (1, 6, 8, 48, 66, 144)
 # how the rows are made: a hidden state, one with a few huge channels, squares near fp32's ends, rows of zeros
 KINDS = ("normal", "outliers", "tiny", "huge", "zeros")
 
@@ -102,7 +102,7 @@ def speed() -> None:
         for norm in norms.values():
             norm.weight = torch.nn.Parameter(torch.ones(n, device="cuda", dtype=BF), requires_grad=False)  # fmt: skip
         rmsnorm.install(torch.nn.ModuleList([norms["ours"]]))
-        for m in (8, 48, 144, 4096):
+        for m in (8, 48, 144):
             x = torch.randn(m, n, device="cuda").to(BF)
             for arm, norm in norms.items():
                 norm(x)
