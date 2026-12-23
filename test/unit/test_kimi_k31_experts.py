@@ -33,7 +33,7 @@ def test_a_launch_leaves_the_ready_counters_at_zero() -> None:
 
 def test_tile_order_by_rows() -> None:
     got = {rows: experts.tile_order(rows) for rows in ROWS}
-    assert got[16] == got[65] == got[128] == got[257] == (4, True)
+    assert got[12] == got[16] == got[65] == got[128] == got[257] == (4, True)
     assert got[17] == got[32] == (4, False) and got[33] == got[64] == (2, False)
     assert got[129] == got[256] == (0, True)
     assert set(got.values()) == {(4, True), (4, False), (2, False), (0, True)}
