@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Kimi-K3.1 draft's one QKV launch against SGLang's four, bit for bit, on gfx950."""
+"""The Kimi-K3.1 draft's one QKV launch against SGLang's four, bit for bit, on gfx950.
+
+Run this whenever this repository moves to a newer SGLang. ``draft_qkv.py`` is a copy of the
+arithmetic in SGLang's ``table_qk_norm_rope_`` and does not follow a change there: the draft would
+then compute other bits with SGLANG_AMD_MONO_K31_DRAFT_KV_STORE=1 than without it, and only this
+test shows it.
+"""
 
 import pytest
 import torch
