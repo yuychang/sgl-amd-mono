@@ -72,28 +72,11 @@ def test_the_rows_are_the_whole_products(small):
     assert small.launched == [(27, 1, 30.0), (40, 2, 30.0)]
 
 
-@pytest.mark.parametrize("heads, tuned", ((1, False), (4, False), (5, True)))
-def test_few_rows_go_to_hipblaslt(monkeypatch, heads, tuned):
-    from sglang.srt.models import kimi_k3
-
-    monkeypatch.setattr(host, "HIPBLASLT_ROWS", 4)
-    asked = []
-
-    def gemm(x, weight, out):
-        asked.append(x.shape[0])
-        torch.mm(x, weight.t(), out=out)
-
-    monkeypatch.setattr(kimi_k3, "_k3_bf16_gemm", gemm)
-    x, whole = torch.randn(heads, 32).to(BF), torch.randn(8, 32).to(BF)
-    out = torch.zeros(heads + 1, 8, dtype=BF)
-    host.whole_product(x, whole, out[:heads])
-    assert asked == ([heads] if tuned else [])
-    assert torch.equal(out[:heads], torch.mm(x, whole.t())) and not out[heads].any()
-
-
-def test_a_rank_past_8192_tokens_can_still_have_few_rows():
-    assert host.shard(8193, rows.WORLD - 1) == (1025, 1018)
-    assert host.shard(8193, 0)[1] > host.HIPBLASLT_ROWS
+def test_the_product_leaves_the_padding_alone():
+    x, whole = torch.randn(3, 32).to(BF), torch.randn(8, 32).to(BF)
+    out = torch.zeros(4, 8, dtype=BF)
+    host.whole_product(x, whole, out[:3])
+    assert torch.equal(out[:3], torch.mm(x, whole.t())) and not out[3].any()
 
 
 def test_the_weight_is_put_together_by_columns(small):

@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 HOOK = "_mono_rows"
 HOOKED = "sglang.srt.models.kimi_k3_amd.moe"
 SGLANG_READS = {
-    "srt/models/kimi_k3.py": ("_k3_bf16_gemm", "forward_pre_o_proj"),
+    "srt/models/kimi_k3.py": ("forward_pre_o_proj",),
     "srt/models/kimi_k3_amd/moe.py": ("ffn_row_shards_hip", "_row_shards"),
 }
 
@@ -37,9 +37,6 @@ HIDDEN = 7168
 # the largest batch of SGLang's prefill graphs; a captured launch would replay one epoch
 GRAPH_TOKENS = 4096
 COPY_BLOCKS = READ_BLOCKS = 128
-# Up to these rows AITER's tuned tiles for the [7168, 12288] weight round two or four partial sums to bf16 before they
-# add them, which is further from the exact sum than the eight partials of SGLang's own path. hipBLASLt adds once.
-HIPBLASLT_ROWS = 1024
 
 
 def choose(layers, count: int) -> list:
@@ -139,14 +136,10 @@ class RowsOProj:
 
 
 def whole_product(heads: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
-    """``heads @ weight.T`` into ``out``, every element one sum rounded to bf16 once. By this rank's rows, not the
-    batch's: just past 8,192 tokens the last rank still has 1,024 or fewer."""
-    from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
-
-    if heads.shape[0] <= HIPBLASLT_ROWS:
-        torch.mm(heads, weight.t(), out=out)
-    else:
-        _k3_bf16_gemm(heads, weight, out=out)
+    """``heads @ weight.T`` into ``out`` through hipBLASLt: every element one sum, rounded to bf16 once. AITER's tuned
+    tiles round two or four partial sums first at up to 1,024 rows, which is further from the exact sum than the eight
+    partials of SGLang's own path, and with more rows they are slower (13 to 45 us)."""
+    torch.mm(heads, weight.t(), out=out)
 
 
 def whole_weight(weight: torch.Tensor, group) -> torch.Tensor:
