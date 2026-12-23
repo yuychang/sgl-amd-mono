@@ -57,7 +57,9 @@ PINNED = {
     # what _run_self_attn runs outside a sequence-parallel prefill
     ("KimiK3DecoderLayer", "_attend"): (
         # SGLang #53323 ends it with an NPU-only KV prefetch (a no-op on ROCm)
-        "51156f11b0b3b988",
+        # The hooks for attention on row shards ask a layer's plugin (kimi_k31/gfx950/rows), which takes
+        # prefill batches from 4,097 tokens on: no decode or verify step
+        "e5b5a837700401c2",
         "_Built._pre_o_proj",
     ),
 }
