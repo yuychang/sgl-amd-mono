@@ -18,6 +18,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _filled(*size, dtype=None, **kw):
+    """``torch.empty`` full of a pattern, for every way it is called; integers stay as they are."""
+    size = size[0] if not isinstance(size[0], int) else size
+    kind = dtype or torch.get_default_dtype()
+    if not kind.is_floating_point:
+        return torch.zeros(size, dtype=dtype, **kw)
+    return torch.full(size, PATTERN, dtype=dtype, **kw)
+
+
 def _rows(kind, m, n, gen):
     x = torch.randn(m, n, device="cuda", generator=gen)
     x = x * torch.rand(m, 1, device="cuda", generator=gen).mul(20).exp2()
@@ -40,11 +49,10 @@ def test_the_norm_has_the_bytes_of_aiters(n, monkeypatch):
 
     from sgl_amd_mono.kimi_k31.gfx950 import rmsnorm
 
-    def filled(shape, **kw):
-        return torch.full(shape, PATTERN, **kw)
-
-    monkeypatch.setattr(torch, "empty", filled)
-    monkeypatch.setattr(torch, "empty_like", lambda t: torch.full_like(t, PATTERN))
+    monkeypatch.setattr(torch, "empty", _filled)
+    monkeypatch.setattr(
+        torch, "empty_like", lambda t, **kw: torch.full_like(t, PATTERN)
+    )
     gen = torch.Generator(device="cuda").manual_seed(n)
     aiters, ours = RMSNorm(n, eps=1e-5), RMSNorm(n, eps=1e-5)
     weight = torch.randn(n, device="cuda", generator=gen).to(BF)
@@ -52,24 +60,27 @@ def test_the_norm_has_the_bytes_of_aiters(n, monkeypatch):
     for norm in (aiters, ours):
         norm.weight = torch.nn.Parameter(weight, requires_grad=False)
     assert rmsnorm.install(torch.nn.ModuleList([ours])) == 1
+    assert ours._forward_method == ours.forward_aiter, (
+        "not the route of a server with aiter"
+    )
     for m in ROWS:
         for kind in KINDS:
             x = _rows(kind, m, n, gen)
-            want, got = aiters.forward_hip(x), ours.forward_hip(x)
+            want, got = aiters(x), ours(x)
             differ = int((_bits(want) != _bits(got)).sum())
             assert differ == 0, (n, m, kind, differ)
             assert kind != "normal" or not (got == PATTERN).all(-1).any()
         # rows of a wider buffer: aiter's norm gets a dense copy of them
         wide = torch.randn(m, n + 512, device="cuda", generator=gen).to(BF)
         x = wide[:, 512:]
-        assert torch.equal(_bits(aiters.forward_hip(x)), _bits(ours.forward_hip(x)))
+        assert torch.equal(_bits(aiters(x)), _bits(ours(x)))
 
         x = _rows("normal", m, n, gen)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            replayed = ours.forward_hip(x)
+            replayed = ours(x)
         x.copy_(_rows("outliers", m, n, gen))
-        want = aiters.forward_hip(x)
+        want = aiters(x)
         assert not torch.equal(_bits(replayed), _bits(want))
         graph.replay()
         torch.cuda.synchronize()
@@ -94,11 +105,11 @@ def speed() -> None:
         for m in (8, 48, 144, 4096):
             x = torch.randn(m, n, device="cuda").to(BF)
             for arm, norm in norms.items():
-                norm.forward_hip(x)
+                norm(x)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     for _ in range(n_launch):
-                        norm.forward_hip(x)
+                        norm(x)
                 arms[arm] = graph
             times = {a: [] for a in arms}
             start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))

@@ -70,21 +70,30 @@ def test_other_inputs_are_sglangs(launched):
     assert not launched
 
 
-def test_sglang_asks_ahead_of_its_own_kernel(launched, monkeypatch):
-    if '"_mono_rms_norm"' not in inspect.getsource(RMSNorm.forward_hip):
+def test_a_servers_norm_asks_ahead_of_aiters_kernel(launched, monkeypatch):
+    """Through the module's own call: the class has a second ROCm route, which a server with aiter never takes."""
+    if '"_mono_rms_norm"' not in inspect.getsource(RMSNorm.forward_aiter):
         pytest.skip("an SGLang without the hook; install refuses it")
-    monkeypatch.setattr(layernorm, "_has_vllm_rms_norm", True)
+    # what SGLANG_USE_AITER=1 sets on a GPU, ahead of the module's construction
+    monkeypatch.setattr(layernorm, "_use_aiter", True)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True, raising=False)
     monkeypatch.setattr(layernorm, "is_batch_invariant_mode_enabled", lambda: False)
     ran = []
-    monkeypatch.setattr(layernorm, "rms_norm", lambda *a: ran.append(a), raising=False)
+    monkeypatch.setattr(
+        layernorm, "rms_norm", lambda x, *a: ran.append(a) or x, raising=False
+    )
     norm, x = _norm(7168), torch.zeros(2, 7168, dtype=BF)
-    norm.forward_hip(x)
+    assert norm._forward_method == norm.forward_aiter
+    norm(x)
     assert len(ran) == 1 and not launched
     rmsnorm.install(torch.nn.ModuleList([norm]))
-    out = norm.forward_hip(x)
+    out = norm(x)
     assert len(ran) == 1 and launched[0][0] is out
-    norm.forward_hip(x.float())
-    assert len(ran) == 2 and len(launched) == 1
+    assert norm(x[None]).shape == (1, 2, 7168)
+    assert len(ran) == 1 and len(launched) == 2
+    monkeypatch.setattr(layernorm, "fused_add_rms_norm", lambda *a: None, raising=False)
+    norm(x, residual=x)  # the fused add and norm stays SGLang's
+    assert len(launched) == 2
 
 
 def test_the_switch_is_in_no_kernels_cache_key():

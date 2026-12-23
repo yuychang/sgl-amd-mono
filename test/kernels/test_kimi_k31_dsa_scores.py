@@ -28,6 +28,15 @@ def _bits(t):
     return t.contiguous().view(torch.uint8)
 
 
+def _filled(*size, dtype=None, **kw):
+    """``torch.empty`` full of a pattern, for every way it is called; integers stay as they are."""
+    size = size[0] if not isinstance(size[0], int) else size
+    kind = dtype or torch.get_default_dtype()
+    if not kind.is_floating_point:
+        return torch.zeros(size, dtype=dtype, **kw)
+    return torch.full(size, PATTERN, dtype=dtype, **kw)
+
+
 @pytest.mark.parametrize("tokens, requests, columns", CASES)
 def test_the_scores_have_the_bytes_of_sglangs(tokens, requests, columns, monkeypatch):
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
@@ -62,9 +71,7 @@ def test_the_scores_have_the_bytes_of_sglangs(tokens, requests, columns, monkeyp
         )  # fmt: skip
 
     step = draw(0)
-    monkeypatch.setattr(
-        torch, "empty", lambda shape, **kw: torch.full(shape, PATTERN, **kw)
-    )
+    monkeypatch.setattr(torch, "empty", _filled)
 
     def reference():
         s = step
@@ -88,6 +95,7 @@ def test_the_scores_have_the_bytes_of_sglangs(tokens, requests, columns, monkeyp
             step[name].copy_(fresh)
         want = reference()
         assert not torch.equal(_bits(replayed), _bits(want))
+        replayed.fill_(PATTERN)  # a row that got shorter keeps what the last replay wrote past its end
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(_bits(replayed), _bits(want)), seed

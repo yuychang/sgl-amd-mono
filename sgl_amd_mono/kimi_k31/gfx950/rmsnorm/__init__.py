@@ -16,7 +16,7 @@ ARCH = "gfx950:sramecc+:xnack-"
 HOOK = "_mono_rms_norm"
 WIDTHS = (3584, 7168)
 SGLANG_READS = {
-    "srt/layers/layernorm.py": ("RMSNorm", "forward_hip", "variance_epsilon"),
+    "srt/layers/layernorm.py": ("RMSNorm", "forward_aiter", "variance_epsilon"),
 }
 
 
@@ -55,7 +55,7 @@ def rms_norm(norm, x: torch.Tensor) -> Optional[torch.Tensor]:
 def refusal() -> Optional[str]:
     from sglang.srt.layers.layernorm import RMSNorm
 
-    if f'"{HOOK}"' not in inspect.getsource(RMSNorm.forward_hip):
+    if f'"{HOOK}"' not in inspect.getsource(RMSNorm.forward_aiter):
         return "sglang.srt.layers.layernorm's RMSNorm takes no plugin launch"
     return None
 
