@@ -113,3 +113,20 @@ def test_a_local_allocation_failure_refuses_on_every_rank(fail_rank, stage):
     assert results[1 - fail_rank] == (
         "refused: peer memory handshake failed on another rank"
     )
+
+
+def test_cached_memory_differs_in_the_allocation_flag_only(monkeypatch):
+    calls = []
+
+    class Hip:
+        def hipExtMallocWithFlags(self, ptr, size, flags):
+            calls.append((size, flags))
+            return 0
+
+        def hipMemset(self, ptr, value, size):
+            return 0
+
+    monkeypatch.setattr(peer, "hip_runtime", lambda: Hip())
+    monkeypatch.setattr(peer.ctypes, "byref", lambda p: setattr(p, "value", 0x1000))
+    assert peer._alloc_uncached(1) == peer._alloc_cached(1) == 0x1000
+    assert calls == [(2 << 20, 0x3), (2 << 20, 0x0)]

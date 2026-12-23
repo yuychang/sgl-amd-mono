@@ -17,6 +17,7 @@ import torch.distributed as dist
 
 _IPC_HANDLE_BYTES = 64
 _IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
+_DEVICE_MALLOC_DEFAULT = 0x0
 _DEVICE_MALLOC_UNCACHED = 0x3
 # a peer maps an IPC handle in 2 MiB granules, so a partial last granule faults there
 _GRANULE = 2 << 20
@@ -75,12 +76,18 @@ def _check(err: int, what: str) -> None:
 
 
 def _alloc_uncached(nbytes: int) -> int:
+    return _alloc(nbytes, _DEVICE_MALLOC_UNCACHED)
+
+
+def _alloc_cached(nbytes: int) -> int:
+    return _alloc(nbytes, _DEVICE_MALLOC_DEFAULT)
+
+
+def _alloc(nbytes: int, flags: int) -> int:
     size = -(-nbytes // _GRANULE) * _GRANULE
     ptr = ctypes.c_void_p()
     _check(
-        hip_runtime().hipExtMallocWithFlags(
-            ctypes.byref(ptr), size, _DEVICE_MALLOC_UNCACHED
-        ),
+        hip_runtime().hipExtMallocWithFlags(ctypes.byref(ptr), size, flags),
         "hipExtMallocWithFlags",
     )
     _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
@@ -121,15 +128,26 @@ class _DeviceBytes:
 
 class PeerBuffer:
     """One uncached buffer a rank and every peer's address (``addresses``, int64
-    on the device). ``group`` is a CPU (gloo) group of the ``npes`` ranks."""
+    on the device). ``group`` is a CPU (gloo) group of the ``npes`` ranks. ``cached``
+    memory is for data whose kernels write it back and invalidate it themselves: a
+    release at system scope before the flag, an acquire behind it."""
 
-    def __init__(self, nbytes: int, group, rank: int, npes: int, device: torch.device):
+    def __init__(
+        self,
+        nbytes: int,
+        group,
+        rank: int,
+        npes: int,
+        device: torch.device,
+        *,
+        cached: bool = False,
+    ):
         self.rank = rank
         self.local, self.bytes = 0, None
         self._opened: list[int] = []
         own_handle, failure = None, None
         try:
-            self.local = _alloc_uncached(nbytes)
+            self.local = (_alloc_cached if cached else _alloc_uncached)(nbytes)
             # a view, not an owner of the memory under it
             self.bytes = torch.as_tensor(
                 _DeviceBytes(self.local, nbytes), device=device
