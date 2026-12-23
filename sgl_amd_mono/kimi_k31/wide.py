@@ -1661,6 +1661,8 @@ class Wide:
         )
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
+        from sgl_amd_mono.kimi_k3.gfx950.k1 import skip_unread
+
         backend = get_attn_backend().linear_attn_backend
         pool, meta = backend.req_to_token_pool, backend.forward_metadata
         cache = pool.mamba_pool.mamba_cache
@@ -1686,7 +1688,7 @@ class Wide:
         vrows = select_verify_intermediate_state_indices(
             backend.verify_intermediate_state_indices,
             fb.req_pool_indices,
-            slots >= 0,
+            (lambda: slots >= 0) if skip_unread() else slots >= 0,
             pool.size,
         )[:R]
         vrows_i32 = vrows.to(torch.int32)

@@ -71,7 +71,7 @@ def _stage_window(
     n = tl.program_id(0)
     c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     m = c < C
-    src = committed + tl.load(lidx + n) * c_l + tl.load(slot) * c_s + c * c_c
+    src = committed + tl.load(lidx + n) * c_l + tl.load(slot).to(tl.int64) * c_s + c * c_c
     dst = conv + n * d_n + c * d_c
     for t in tl.static_range(WIN):
         tl.store(dst + t * d_t, tl.load(src + t * c_t, mask=m), mask=m)
@@ -88,9 +88,9 @@ def _hand_back(
     c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     m = c < C
     li = tl.load(lidx + n)
-    src = committed + li * c_l + tl.load(slot) * c_s + c * c_c
+    src = committed + li * c_l + tl.load(slot).to(tl.int64) * c_s + c * c_c
     new = conv + tl.load(bidx + n) * d_n + c * d_c
-    dst = view + li * v_l + tl.load(row) * v_r + c * v_c
+    dst = view + li * v_l + tl.load(row).to(tl.int64) * v_r + c * v_c
     for j in tl.static_range(QLEN):
         for t in tl.static_range(WIN):
             if j + 1 + t < WIN:
@@ -102,6 +102,12 @@ def _hand_back(
 
 def _conv_triton() -> bool:
     return os.environ.get("SGLANG_AMD_MONO_CHECK") != "1"
+
+
+def skip_unread() -> bool:
+    """SGLang's switch, by its name: an SGLang from before it still takes this side's part."""
+    value = os.environ.get("SGLANG_OPT_SPEC_SKIP_UNREAD_METADATA", "")
+    return value.lower() in ("true", "1", "yes", "y", "on")
 
 
 # Said once a process. This catches a launch that is built but never reached.
@@ -751,7 +757,8 @@ def prepare(batch: Optional[K1Batch], forward_batch) -> Optional[dict]:
     rows = select_verify_intermediate_state_indices(
         backend.verify_intermediate_state_indices,
         forward_batch.req_pool_indices,
-        slots >= 0,
+        # a mask only stable request rows read; a callable is evaluated only for them
+        (lambda: slots >= 0) if skip_unread() else slots >= 0,
         pool.size,
     )
     st = {
@@ -777,8 +784,10 @@ def prepare(batch: Optional[K1Batch], forward_batch) -> Optional[dict]:
     if not _step_shapes_ok(batch, st):
         return None
     # One request a launch, so one slot and one state row for the whole step.
-    slot = slots[:1].long()
-    row = rows[:1].long()
+    slot, row = slots[:1], rows[:1]
+    if not (skip_unread() and ring and _conv_triton()):
+        # torch indexes with them there; the launches below read int32 as it is
+        slot, row = slot.long(), row.long()
     st["slot"], st["row"] = slot, row
     st["slot_i32"] = slot.to(torch.int32)
     qlen = st["num_draft"]
