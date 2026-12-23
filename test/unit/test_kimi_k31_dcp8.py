@@ -184,6 +184,22 @@ def test_one_object_serves_the_three_steps_of_a_layer():
     )
 
 
+def test_the_attention_is_asked_on_the_module_a_dcp_decode_step_calls():
+    """Under DCP the verify step calls ``attn_mqa_for_dcp_decode``; on ``attn_mqa`` the hook would never run."""
+    import inspect
+
+    from sglang.srt.models.deepseek_common.attention_forward_methods import (
+        forward_mla_rocm,
+    )
+
+    attn = _attention()
+    launches = host.DsaLaunches(attention=lambda **step: step["sm_scale"])
+    launches.install([attn])
+    asked = vars(attn.attn_mqa_for_dcp_decode)[host.HOOK]
+    assert asked.attention(q_nope=torch.zeros(8, 96, 512), sm_scale=0.5) == 0.5
+    assert "self.attn_mqa_for_dcp_decode(" in inspect.getsource(forward_mla_rocm)
+
+
 def test_the_first_step_of_a_width_says_which_side_runs_it(caplog):
     caplog.set_level("INFO")
     launches = host.DsaLaunches(tail=lambda partials: None if len(partials) > 96 else 1)
