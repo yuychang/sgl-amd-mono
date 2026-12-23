@@ -47,7 +47,7 @@ from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.ops import fresh, ld_i32, sfresh64, sload64, uniform
+from sgl_amd_mono.common.ops import KernArgs, fresh, ld_i32, sfresh64, sload64, uniform
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
 from sgl_amd_mono.kimi_k3.gfx950 import kda_layer as one
@@ -66,12 +66,12 @@ MAX_LAYERS = 4
 
 # a layer's operands in the table, 8 bytes each: pointers, then strides
 K1_PTRS = (
-    "k_prefix", "k_stream", "blocks", "k_ares_nw", "k_ares_qk", "k_in_nw", "w_in", "w_fb", "conv_w", "conv_st",
+    "k_prefix", "blocks", "k_ares_nw", "k_ares_qk", "k_in_nw", "w_in", "w_fb", "conv_w", "conv_st",
     "a_log", "dt_bias", "on_w", "rstate", "st_idx", "num_acc", "ring_k", "ring_v", "ring_g", "ring_b",
     "w_ins", "w_in_fab",
 )  # fmt: skip
 K2_PTRS = (
-    "core", "prefix_in", "w_o", "prefix", "ares_nw", "ares_qk", "in_nw", "w_gate", "bias", "w_ld", "w_sgu",
+    "prefix_in", "w_o", "prefix", "ares_nw", "ares_qk", "in_nw", "w_gate", "bias", "w_ld", "w_sgu",
     "w_sd", "w13", "w13s", "w2", "w2s", "ln_w", "w_up", "out",
 )  # fmt: skip
 K1_INTS = (
@@ -80,6 +80,10 @@ K1_INTS = (
 INTS = ("blk_sm", "blk_sr", *K1_INTS)
 FIELDS = (*K1_PTRS, *K2_PTRS, *INTS)
 ROW = len(FIELDS) * 8
+# what a ``head`` run takes as arguments and not from its table: a step's own tensors, whose addresses are known only
+# while a graph that launches it is captured. ``stream`` and ``core``: layer 0's input rows and attention output;
+# ``kept``: layer 0's output, rows that nothing else in the run writes; ``out``: the last layer's output
+GIVEN = ("stream", "core", "kept", "out", "blocks", "st_idx")
 
 _STREAM = fx.Stream(None)
 
@@ -146,30 +150,34 @@ def _stream_in(c, bid):
     gpu.barrier()
 
 
-def _k1_args(v):
+def _k1_operands(z):
     """K1's operands by its stages' names: the incoming rows ``prefix_in``, the completed stream ``prefix``."""
-    a = {n.removeprefix("k_"): x for n, x in v.items()} | {"delta": 0, "x_dbg": 0}
-    return a | {"prefix_in": a["prefix"], "prefix": a["stream"]}
+    a = {n.removeprefix("k_"): x for n, x in vars(operands(z.base, *K1_PTRS, *INTS)).items()}
+    g = z.m.ka("kept", "blocks", "st_idx")
+    whole = (z.li == 1).select(g.kept, a["prefix"])
+    return a | {"prefix_in": a["prefix"], "prefix": whole, "blocks": g.blocks, "st_idx": g.st_idx, "delta": 0, "x_dbg": 0}
 
 
-def _k2_names(f, key, z, *more):
+def _k2_names(f, key, z):
     """K2's operands and the names its stages read, for the part of the layer that is about to run."""
-    m, a = z.m, operands(z.base, *K2_PTRS, "blocks", "blk_sm", "blk_sr")
+    m, li, a = z.m, z.li, vars(operands(z.base, *K2_PTRS, "blk_sm", "blk_sr"))
+    g = m.ka("stream", "core", "kept", "out", "blocks")
+    came = (li == 0).select(g.stream, (li == 1).select(g.kept, a["prefix_in"]))
+    a |= {"prefix_in": came, "core": g.core, "out": g.out, "blocks": g.blocks, "x_dbg": 0}
     scratch, own, peers, epoch = (sfresh64(v) for v in (m.scratch, m.own, m.peers, m.epoch))
     bases = [sload64(peers + fx.Int64(8 * p)) for p in range(TP)]
     par = uniform(ld_i32(epoch, 0)) % 2
     tid = fresh(z.tid) & (THREADS - 1)  # off K1's lane math (``kda_layer``)
     c = f.k2_context(
-        {**vars(a), "x_dbg": 0}, m.lds, m.rl, m.st, scratch, own, bases, par, z.slot, Mailbox(z.tag + K2_SLOT),
-        m.rank, tid, z.bid,
+        a, m.lds, m.rl, m.st, scratch, own, bases, par, z.slot, Mailbox(z.tag + K2_SLOT), m.rank, tid, z.bid,
     )  # fmt: skip
-    return c | {"loads_done": key.loads_done, "stream_dev": not key.plain}, a
+    return c | {"loads_done": key.loads_done, "stream_dev": not key.plain}
 
 
 @flyc.jit
 def _head_oproj(f, key, z):
     """The DSA layer's o_proj, from its attention output in memory, where K2 alone has it with this seam."""
-    c, _ = _k2_names(f, key, z)
+    c = _k2_names(f, key, z)
     first = SEAMS["quarters"].ctas
     n = BLOCKS - first
     c |= {"oproj_order": True, "o_place": (n, k2.OTASKS // n)}
@@ -185,7 +193,7 @@ def _kda_oproj(f, key, z):
     mb2 = Mailbox(z.tag + K2_SLOT)
     core = sreg(scratch, f.lay1["core"][0], "core")
     c = f.k1_context(
-        _k1_args(vars(operands(z.base, *K1_PTRS, *INTS))), m.lds, m.st, scratch, Mailbox(z.tag - 1),
+        _k1_operands(z), m.lds, m.st, scratch, Mailbox(z.tag - 1),
         lambda t, task, e, ys: mb2.put_bf(core, one.core_elem(t, task, e), ys), tid, bid,
     )  # fmt: skip
     finals = k2.sent_offset() + k2.sent_layout()["finals"][0]
@@ -204,11 +212,11 @@ def _kda_oproj(f, key, z):
         else:
             join(c, bid)
     if const_expr(key.twin):  # noqa: SIM102 (traced: `and` does not combine traced values)
-        if bid < 0:
+        if m.rank < 0:  # not on ``bid``: LLVM knows its range here and drops the block
             kda.gemv_two(c, 0)
     one.in_proj(c, bid, NA, key.ahead)
     kda.kda_tasks(c, on, c["tls"])
-    c2, _ = _k2_names(f, key, z)
+    c2 = _k2_names(f, key, z)
     if bid >= one.O0:
         one.stage_oproj(c2, bid)
 
@@ -247,11 +255,11 @@ def _headed_layer(f, key, m, li):
     else:
         _kda_oproj(f, key, z)
     stamp(on, tls, tid, 1)
-    c, a = _k2_names(f, key, z)
+    c = _k2_names(f, key, z)
     four, wide = SEAMS["quarters"].flags, SEAMS["columns"].flags
     c["xflags"] = (li == 1).select(fx.Int32(wide), fx.Int32(four)) if key.writes else four
     mlp = partial(_mlp_by_layer, li=li, nb=key.k2.nblocks, writes=key.writes, dev=not key.plain)
-    one.k2_rest(c, f, a.w_sd, SimpleNamespace(ctas=NA, mlp=mlp))
+    one.k2_rest(c, f, c["args"]["w_sd"], SimpleNamespace(ctas=NA, mlp=mlp))
     if li == key.layers - 1:
         if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
             k2b.stage_reduce(c, bid - k2b.RED0)
@@ -278,7 +286,7 @@ def _layer(f, key, m, li):
     stamp_begin(on, tls, tid, TL_POINTS)
     # ---------------------------------------------------- K1
     v = vars(operands(base, *K1_PTRS, *INTS))
-    a1 = _k1_args(v)
+    a1 = {n.removeprefix("k_"): x for n, x in v.items()} | {"delta": 0, "x_dbg": 0}
     mb2 = Mailbox(tag + K2_SLOT)
     core = sreg(scratch, f.lay1["core"][0], "core")
     c1 = f.k1_context(
@@ -341,9 +349,12 @@ def build(key: KdaRunBuild):
         + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
     )
 
+    ka = KernArgs([(n, 8) for n in ("epoch", "scratch", "peers", "table", "tl", *GIVEN)] + [("rank", 4), ("layer", 4)])
+
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kda_run(
-        epoch: Int64, scratch: Int64, peers: Int64, table: Int64, tl: Int64, rank: Int32, layer: Int32,
+        epoch: Int64, scratch: Int64, peers: Int64, table: Int64, tl: Int64, stream: Int64, core: Int64, kept: Int64,
+        out: Int64, blocks: Int64, st_idx: Int64, rank: Int32, layer: Int32,
     ):  # fmt: skip
         _ = keyed
         own = sload64(peers + fx.Int64(rank) * 8)
@@ -356,7 +367,7 @@ def build(key: KdaRunBuild):
             alloc = fx.SharedAllocator()
             m = SimpleNamespace(
                 tid=fx.thread_idx.x, bid=fx.block_idx.x, epoch=epoch, scratch=scratch, peers=peers, own=own,
-                table=table, tl=tl, rank=rank, layer=layer, lds=alloc.allocate(Smem).peek(),
+                table=table, tl=tl, rank=rank, layer=layer, ka=ka, lds=alloc.allocate(Smem).peek(),
                 rl=alloc.allocate(RouteLds).peek(), st=alloc.allocate(StageLds),
             )  # fmt: skip
             for li in range(key.layers):
@@ -364,70 +375,73 @@ def build(key: KdaRunBuild):
 
     @flyc.jit
     def launch(
-        epoch: Int64, scratch: Int64, peers: Int64, table: Int64, tl: Int64, rank: Int32, layer: Int32,
-        stream: fx.Stream = _STREAM,
+        epoch: Int64, scratch: Int64, peers: Int64, table: Int64, tl: Int64, stream: Int64, core: Int64, kept: Int64,
+        out: Int64, blocks: Int64, st_idx: Int64, rank: Int32, layer: Int32, queue: fx.Stream = _STREAM,
     ):  # fmt: skip
         _ = keyed
-        kda_run(epoch, scratch, peers, table, tl, rank, layer).launch(
-            grid=(BLOCKS,), block=(THREADS,), stream=stream
-        )
+        kda_run(epoch, scratch, peers, table, tl, stream, core, kept, out, blocks, st_idx, rank, layer).launch(
+            grid=(BLOCKS,), block=(THREADS,), stream=queue
+        )  # fmt: skip
 
     _BUILDS[key] = launch
     return launch
 
 
-def run_table(key: KdaRunBuild, layers: list, *, stream, prefixes, blocks, out, kept=None) -> torch.Tensor:
-    """The run's operands on the device: once, outside any graph capture, and kept while a graph that
-    launches it lives. ``layers``: ``kda_layer_launch``'s (k1_args, k2_args) a layer, without the
-    residual's buffers. ``stream``: the first layer's input rows; ``prefixes``: two row buffers the
-    layers' updated prefixes alternate in; ``out``: the last layer's output; ``kept``: rows of their own
-    for layer 0's output, which nothing in the run writes again (else ``prefixes`` hold it for a while).
-    ``head``: layer 0's k1_args are None and its k2_args have ``core``, the attention output."""
-    assert len(layers) == key.layers and blocks.size(1) >= key.k2.nblocks
+def table_rows(key: KdaRunBuild, layers: list, *, prefixes, blocks, stream=None, out=None) -> list:
+    """The run's operand table as host integers, a row a layer. ``layers``: ``kda_layer_launch``'s (k1_args, k2_args) a
+    layer, without the residual's buffers; ``prefixes``: two row buffers the layers' updated prefixes alternate in;
+    ``stream`` and ``out``: the first layer's input rows and the last one's output. A ``head`` run has no k1_args for
+    layer 0 and takes ``GIVEN`` at the launch: here ``blocks`` and ``st_idx`` give only their strides."""
+    assert len(layers) == key.layers and blocks.size(1) >= key.k2.nblocks and (stream is None) == (out is None) == key.head
+    address = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
     rows = []
     for i, (a, b) in enumerate(layers):
         assert (a is None) == (key.head and i == 0)
-        if a is None:
-            assert b["core"].shape == (key.k2.tokens, k2a.PROJ) and b["core"].is_contiguous()
-            assert b["w_o"].dtype == torch.bfloat16 and b["w_o"].is_contiguous() and b["w_up"].is_contiguous()
-            ptr = {n: None for n in K1_PTRS} | {n: b[n] for n in K2_PTRS if n not in ("prefix_in", "prefix", "out")}
-            ptr |= {"prefix_in": stream, "prefix": prefixes[0], "blocks": blocks, "out": out}
-            val = dict.fromkeys(INTS, 0) | dict(blk_sm=blocks.stride(0), blk_sr=blocks.stride(1))
-            rows.append([(0 if ptr[n] is None else ptr[n].data_ptr()) if n in ptr else val[n] for n in FIELDS])
-            continue
-        kda.wfmt.check(fmt=key.k1.wfmt, w=a["w_in"], scale=a["w_in_scale"], rows=kda.NPROJ, k=HIDDEN)
         assert b["w_o"].dtype == torch.bfloat16 and b["w_o"].shape == (HIDDEN, k2a.PROJ) and b["w_o"].is_contiguous()
-        assert b["w_up"].is_contiguous() and a["conv_state"].dtype == torch.bfloat16
-        assert a["rstate"].dtype == kda.state_dtype(key.k1) and a["ring"][0].shape[2] >= key.k1.qlen
+        assert b["w_up"].is_contiguous()
         # layer i > 0 completes the stream in the buffer that holds layer i - 1's updated prefix
         came = stream if i == 0 else prefixes[(i - 1) % 2]
-        whole = kept if i == 1 and kept is not None else came
-        ring = dict(zip(("ring_k", "ring_v", "ring_g", "ring_b"), a["ring"]))
-        ptr = {
-            "core": None, "k_prefix": came, "k_stream": whole, "prefix_in": whole, "prefix": prefixes[i % 2], "blocks": blocks, "out": out,
-            "k_ares_nw": a["ares_nw"], "k_ares_qk": a["ares_qk"], "k_in_nw": a["in_nw"], "conv_st": a["conv_state"],
-            "w_ins": a["w_in_scale"], "w_in_fab": a["w_in_fab"], **ring,
-            **{n: a[n] for n in ("w_in", "w_fb", "conv_w", "a_log", "dt_bias", "on_w", "rstate", "st_idx", "num_acc")},
-            **{n: b[n] for n in K2_PTRS if n not in ("core", "prefix_in", "prefix", "out")},
-        }  # fmt: skip
-        conv = a["conv_state"]
-        val = dict(
-            blk_sm=blocks.stride(0), blk_sr=blocks.stride(1), cs_seq=conv.stride(0), cs_dim=conv.stride(1),
-            cs_tok=conv.stride(2), rs_seq=a["rstate"].stride(0), st_stride=a["st_idx"].stride(0),
-            rk_seq=ring["ring_k"].stride(0), rv_seq=ring["ring_v"].stride(0), rg_seq=ring["ring_g"].stride(0),
-            rb_seq=ring["ring_b"].stride(0), ring_len=ring["ring_k"].shape[2],
-        )  # fmt: skip
-        rows.append([(0 if ptr[n] is None else ptr[n].data_ptr()) if n in ptr else val[n] for n in FIELDS])
-    return torch.tensor(rows, dtype=torch.int64, device=blocks.device)
+        ptr = {n: b[n] for n in K2_PTRS if n not in ("prefix_in", "prefix", "out")}
+        ptr |= {"k_prefix": came, "prefix_in": came, "prefix": prefixes[i % 2], "out": out, "blocks": None if key.head else blocks}
+        val = dict.fromkeys(INTS, 0) | dict(blk_sm=blocks.stride(0), blk_sr=blocks.stride(1))
+        if a is not None:
+            kda.wfmt.check(fmt=key.k1.wfmt, w=a["w_in"], scale=a["w_in_scale"], rows=kda.NPROJ, k=HIDDEN)
+            assert a["conv_state"].dtype == torch.bfloat16
+            assert a["rstate"].dtype == kda.state_dtype(key.k1) and a["ring"][0].shape[2] >= key.k1.qlen
+            ring = dict(zip(("ring_k", "ring_v", "ring_g", "ring_b"), a["ring"]))
+            conv = a["conv_state"]
+            ptr |= {
+                "k_ares_nw": a["ares_nw"], "k_ares_qk": a["ares_qk"], "k_in_nw": a["in_nw"], "conv_st": conv,
+                "w_ins": a["w_in_scale"], "w_in_fab": a["w_in_fab"], **ring, "st_idx": None if key.head else a["st_idx"],
+                **{n: a[n] for n in ("w_in", "w_fb", "conv_w", "a_log", "dt_bias", "on_w", "rstate", "num_acc")},
+            }  # fmt: skip
+            val |= dict(
+                cs_seq=conv.stride(0), cs_dim=conv.stride(1), cs_tok=conv.stride(2), rs_seq=a["rstate"].stride(0),
+                st_stride=a["st_idx"].stride(0), rk_seq=ring["ring_k"].stride(0), rv_seq=ring["ring_v"].stride(0),
+                rg_seq=ring["ring_g"].stride(0), rb_seq=ring["ring_b"].stride(0), ring_len=ring["ring_k"].shape[2],
+            )  # fmt: skip
+        rows.append([val[n] if n in val else address(ptr.get(n)) for n in FIELDS])
+    return rows
 
 
-def kda_run_launch(key: KdaRunBuild, table, *, scratch, peers, rank, epoch, layer, tl=None) -> None:
-    """``layer``: the first layer's slot; the run takes ``key.layers`` slots from there. ``tl``: int64
-    [layers, BLOCKS, TL_POINTS] of a timeline build."""
+def run_table(key: KdaRunBuild, layers: list, *, blocks, **kw) -> torch.Tensor:
+    """``table_rows`` on the device: once, outside any graph capture, and kept while a graph that launches it lives."""
+    return torch.tensor(table_rows(key, layers, blocks=blocks, **kw), dtype=torch.int64, device=blocks.device)
+
+
+def kda_run_launch(key: KdaRunBuild, table, *, scratch, peers, rank, epoch, layer, tl=None, given=None) -> None:
+    """``layer``: the first layer's slot; the run takes ``key.layers`` slots from there. ``given``: ``GIVEN``'s tensors
+    by name, for a ``head`` run. ``tl``: int64 [layers, BLOCKS, TL_POINTS] of a timeline build."""
     assert table.shape == (key.layers, len(FIELDS)) and scratch.numel() >= one.scratch_alloc_bytes()
-    assert 0 <= layer and layer + key.layers <= K2_SLOT and k2.SENT_READY
+    assert 0 <= layer and layer + key.layers <= K2_SLOT and k2.SENT_READY and (given is not None) == key.head
+    if key.head:
+        rows = key.k2.tokens
+        assert set(given) == set(GIVEN) and given["st_idx"].dtype == torch.int32
+        assert all(given[n].shape == (rows, HIDDEN) for n in ("stream", "kept", "out")) and given["core"].shape == (rows, k2a.PROJ)
+        assert all(given[n].dtype == torch.bfloat16 and given[n].is_contiguous() for n in ("stream", "core", "kept", "out"))
+        assert given["blocks"].dtype == torch.bfloat16 and given["blocks"].size(1) >= key.k2.nblocks
     _run_compiled(
         build(key), epoch.data_ptr(), scratch.data_ptr(), peers.data_ptr(), table.data_ptr(),
-        0 if tl is None else tl.data_ptr(), rank, layer, torch.cuda.current_stream(),
+        0 if tl is None else tl.data_ptr(), *(given[n].data_ptr() if key.head else 0 for n in GIVEN), rank, layer,
+        torch.cuda.current_stream(),
     )  # fmt: skip
-
