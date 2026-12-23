@@ -38,6 +38,7 @@ from flydsl.expr import gpu, range_constexpr
 
 from sgl_amd_mono.common.ops import _xpartner, uniform, wave_umax
 from sgl_amd_mono.common.plan import THREADS
+from sgl_amd_mono.common.sync import Agrees
 from sgl_amd_mono.kimi_k3.gfx950.stages import moe
 from sgl_amd_mono.kimi_k3.gfx950.stages.moe import CAND0, R_PARTS, TOPK, TP, E
 from sgl_amd_mono.kimi_k3.gfx950.stamps import mark, stamp
@@ -89,7 +90,8 @@ def stage_route8(c, t):
             (own, moe.rlogp_pair(e // EN, q, s, t, e % EN), 1)
             for e in es
             for q in range(R_PARTS)
-        ]
+        ],
+        wave_agrees=Agrees.OWN_ADDRESS,
     )
     parts = [moe.f32_of(g[0]) for g in got]
     stamp(tl_on, tls, tid, 14)

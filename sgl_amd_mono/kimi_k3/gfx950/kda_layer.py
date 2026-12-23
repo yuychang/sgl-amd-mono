@@ -38,7 +38,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     sel,
 )
-from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
+from sgl_amd_mono.common.sync import Agrees, Mailbox, preg, shift, sreg
 from sgl_amd_mono.kimi_k3 import MAX_BLOCKS, MAX_ROWS
 from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
 from sgl_amd_mono.kimi_k3.gfx950.attention import kda
@@ -167,7 +167,7 @@ def load_core(c):
     would flood the fabric under the tasks' own reads."""
     s, tid = c["S"], c["tid"]
     if tid < KDA_TASKS:
-        c["poll"]([(c["core"], core_elem(s - 1, tid, kda.VCH - 2) // 2, 1)])
+        c["poll"]([(c["core"], core_elem(s - 1, tid, kda.VCH - 2) // 2, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     k2b.poll_rows_to_lds(c, c["core"], PROJ, s, c["xl"], PROJ + LDS_PAD, PROJ, 0)
 

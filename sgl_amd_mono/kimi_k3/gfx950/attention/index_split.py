@@ -51,7 +51,7 @@ from sgl_amd_mono.common.ops import (
     wave_incl_scan,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import _spin
+from sgl_amd_mono.common.sync import Agrees, _spin
 from sgl_amd_mono.kimi_k3.gfx950.attention import index_plan as ip
 from sgl_amd_mono.kimi_k3.gfx950.attention.index_plan import (
     BINS,
@@ -187,7 +187,7 @@ def _push_quad(c, region, at, words, tag):
         _put_quad(c["bases"][p] + c["at"][region], at, words, tag, CM_SYS)
 
 
-def _poll_quads(base, ats, tag, cm):
+def _poll_quads(base, ats, tag, cm, wave_agrees=None):
     """The quads ``ats`` once each carries ``tag``: their three words, flat."""
 
     def load_all():
@@ -207,7 +207,7 @@ def _poll_quads(base, ats, tag, cm):
             bad = bad | (v[4 * q + 3] != tag)
         return bad
 
-    v = _spin(load_all, pending)
+    v = _spin(load_all, pending, wave_agrees=wave_agrees)
     return [v[4 * q + e] for q in range(len(ats)) for e in range(3)]
 
 
@@ -429,6 +429,7 @@ def stage_cut(c, tag):
             [at + q for q in range(STAIR_QUADS)],
             tag,
             CM_SYS,
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         prev = fx.Int32(0)
         for j in range_constexpr(SLOTS):
@@ -517,6 +518,7 @@ def stage_head(c, tag):
         [ip.key_quad(s * leaves + tid, q, c["entries"]) for q in range(INLINE_QUADS)],
         tag,
         CM_SYS,
+        wave_agrees=Agrees.OWN_ADDRESS,
     )
     count = words[0]
     inline = fx.min(count, fx.Int32(INLINE))
@@ -564,7 +566,7 @@ def stage_head(c, tag):
             e = fx.ptr_load(c["leaf_tab"] + (leaves + leaf)) + 2 * k
             left = fx.ptr_load(c["leaf_tab"] + (2 * leaves + leaf)) - INLINE - 2 * k
             at = ip.key_quad(s * leaves + leaf, INLINE_QUADS + k, c["entries"])
-            got = _poll_quads(keys, [at], tag, CM_SYS)
+            got = _poll_quads(keys, [at], tag, CM_SYS, wave_agrees=Agrees.OWN_ADDRESS)
             _store_key(c, left > 0, e, got[0], got[2] & mask, leaf)
             _store_key(c, left > 1, e + 1, got[1], (got[2] >> IDX_BITS) & mask, leaf)
         _lds_barrier()

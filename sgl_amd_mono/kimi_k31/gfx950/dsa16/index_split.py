@@ -15,6 +15,7 @@ from sgl_amd_mono.common.ops import (
     CM_DEV, CM_SYS, ld_i32, load_ptr64, peer_bases, uniform,
 )
 from sgl_amd_mono.common.plan import THREADS, WAVES
+from sgl_amd_mono.common.sync import Agrees
 from sgl_amd_mono.kimi_k3.gfx950.attention import index_plan as ip
 from sgl_amd_mono.kimi_k3.gfx950.attention.index_split import (
     AGAIN, CAND, DONE, HEADS, INLINE, INLINE_QUADS, NO_POS, PAGE, PAGE_BYTES, PAGE_SCALES,
@@ -104,6 +105,7 @@ def stage_head(c, tag):
         [ip.key_quad(s * leaves + tid % leaves, q, c["entries"]) for q in range(INLINE_QUADS)],
         tag,
         CM_SYS,
+        wave_agrees=Agrees.OWN_ADDRESS,
     )
     count = (tid < leaves).select(words[0], fx.Int32(0))
     inline = fx.min(count, fx.Int32(INLINE))
@@ -152,7 +154,7 @@ def stage_head(c, tag):
             e = fx.ptr_load(c["leaf_tab"] + (leaves + leaf)) + 2 * k
             left = fx.ptr_load(c["leaf_tab"] + (2 * leaves + leaf)) - INLINE - 2 * k
             at = ip.key_quad(s * leaves + leaf, INLINE_QUADS + k, c["entries"])
-            got = _poll_quads(keys, [at], tag, CM_SYS)
+            got = _poll_quads(keys, [at], tag, CM_SYS, wave_agrees=Agrees.OWN_ADDRESS)
             _store_key(c, left > 0, e, got[0], got[2] & mask, leaf)
             _store_key(c, left > 1, e + 1, got[1], (got[2] >> IDX_BITS) & mask, leaf)
         _lds_barrier()

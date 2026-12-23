@@ -26,7 +26,7 @@ from sgl_amd_mono.common.ops import (
     wave_max,
 )
 from sgl_amd_mono.common.plan import THREADS
-from sgl_amd_mono.common.sync import publish
+from sgl_amd_mono.common.sync import Agrees, publish
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     COLS,
     GSL,
@@ -351,7 +351,11 @@ def stage_gate(c, t):
         g = tid // nq
         q = tid % nq
         vals = c["poll"](
-            [(c["part"], (((g * GSL + k) * s + t) * ns) * 2 + q, 1) for k in range(GSL)]
+            [
+                (c["part"], (((g * GSL + k) * s + t) * ns) * 2 + q, 1)
+                for k in range(GSL)
+            ],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         fx.ptr_store(sum_polled(vals), red + (g * nq + q))
     gpu.barrier()
@@ -405,7 +409,7 @@ def stage_gate_local(c):
         specs += [
             (c["part"], (((g * GSL + k) * s + t) * ns) * 2 + q, 1) for k in range(GSL)
         ]
-    got = c["poll"](specs, per * GSL)
+    got = c["poll"](specs, per * GSL, wave_agrees=Agrees.OWN_ADDRESS)
     for r in range_constexpr(per):
         acc = f32_of(got[r * GSL][0])
         for k in range_constexpr(1, GSL):
@@ -452,7 +456,7 @@ def stage_mix(c, task, ld=None):
         stage_gate_local(c)
     else:
         if tid < nw:
-            v = c["poll"]([(c["wgt"], tid, 1)])[0][0]
+            v = c["poll"]([(c["wgt"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)[0][0]
             fx.ptr_store(f32_of(v), red + tid)
         gpu.barrier()
     mark(c, 29)  # mix: WGT in
@@ -481,7 +485,10 @@ def stage_mix(c, task, ld=None):
     if tid < 8 * s:
         g = tid // s
         tt = tid % s
-        vals = c["poll"]([(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)])
+        vals = c["poll"](
+            [(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
         fx.ptr_store(sum_polled(vals), red + (128 + g * s + tt))
     gpu.barrier()
     mark(c, 31)  # mix: MSQ in

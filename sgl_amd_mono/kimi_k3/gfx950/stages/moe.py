@@ -90,6 +90,7 @@ from sgl_amd_mono.common.plan import (
 )
 from sgl_amd_mono.common.sync import (
     POLL_MAX,
+    Agrees,
     Mailbox,
     poll_sent,
     preg,
@@ -399,7 +400,10 @@ def early_out(c, kind, i, q, red):
             if q > 0:
                 c["put"](region, at(q), v)
             if q == 0:
-                got = c["poll"]([(region, at(qq), 1) for qq in range(1, parts)])
+                got = c["poll"](
+                    [(region, at(qq), 1) for qq in range(1, parts)],
+                    wave_agrees=Agrees.OWN_ADDRESS,
+                )
                 for qq in range_constexpr(parts - 1):
                     v = v + f32_of(got[qq][0])
                 fx.ptr_store(v, c["av"] + tid)
@@ -455,7 +459,8 @@ def early_out_lq(c, i, q, accs):
     if live & (q == 0):
         nq = LQ_PARTS - 1
         got = c["poll"](
-            [(region, at(qq, h), 1) for h in range(2) for qq in range(1, LQ_PARTS)]
+            [(region, at(qq, h), 1) for h in range(2) for qq in range(1, LQ_PARTS)],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         for h in range_constexpr(2):
             v = vs[h]
@@ -542,7 +547,7 @@ def early_compute(c, kind, i, q, ops):
             stamp(c["tl_on"], c["tls"], c["tid"], 20)  # router: x published
     elif const_expr(c.get("xflags") is not None):
         if tid < c["xflags"]:
-            c["poll"]([(c["xrdy"], tid, 1)])
+            c["poll"]([(c["xrdy"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
         gpu.barrier()
         if const_expr(kind == 0):
             stamp(c["tl_on"], c["tls"], c["tid"], 20)  # router: x published
@@ -586,7 +591,9 @@ def poll_rows_to_lds(c, region, k, s, xl, xrow, ldk, k0):
         es = [fx.min(tid + THREADS * i, quads - 1) for i in ii]
         tk = [(e // (k // 4), e % (k // 4) * 4) for e in es]
         got = c["poll"](
-            [(region, (t * ldk + k0 + kk) // 2, 2) for t, kk in tk], batch=len(ii)
+            [(region, (t * ldk + k0 + kk) // 2, 2) for t, kk in tk],
+            batch=len(ii),
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         for j in range_constexpr(len(ii)):
             t, kk = tk[j]
@@ -620,7 +627,7 @@ def route_parts(c, t):
                     1,
                 )
             )
-        got = c["poll"](specs, batch=per)
+        got = c["poll"](specs, batch=per, wave_agrees=Agrees.OWN_ADDRESS)
         for i in range_constexpr(per):
             fx.ptr_store(f32_of(got[i][0]), c["rlp"] + (wave * E + lane + 64 * i))
     gpu.barrier()
@@ -900,7 +907,11 @@ def stage_route(c, t):
                     )
                 )
             # batch: the 14 in one round trip (POLL_MAX splits them in two)
-            got = c["poll"](specs, batch=per) if batch else c["poll"](specs)
+            got = (
+                c["poll"](specs, batch=per, wave_agrees=Agrees.OWN_ADDRESS)
+                if batch
+                else c["poll"](specs, wave_agrees=Agrees.OWN_ADDRESS)
+            )
             lgs = [f32_of(got[i][0]) for i in range(per)]
         # 14: every rank's router logits landed (the route's wait, apart from its select)
         stamp(c["tl_on"], c["tls"], c["tid"], 14)
@@ -1005,7 +1016,7 @@ def load_route2(c):
     if tid < nw:
         fx.ptr_store(fx.Int32(0), rt["flag"] + tid)
     if tid < n:
-        v = c["poll"]([(c["route"], tid, 1)])[0][0]
+        v = c["poll"]([(c["route"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)[0][0]
         fx.ptr_store(v, rt["route"] + tid)
     gpu.barrier()
     mark(c, 34)  # route table: ROUTE in
@@ -1050,7 +1061,7 @@ def load_route(c):
     rt = c["rt"]
     n = s * 2 * TOPK
     if tid < n:
-        v = c["poll"]([(c["route"], tid, 1)])[0][0]
+        v = c["poll"]([(c["route"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)[0][0]
         fx.ptr_store(v, rt["route"] + tid)
     for i in range_constexpr((E + THREADS - 1) // THREADS):
         e = tid + THREADS * i
@@ -1106,7 +1117,8 @@ def load_latq(c):
             [
                 (c["peer"]["latq_own"], fx.min(tid + THREADS * i, n - 1), 1)
                 for i in range(per)
-            ]
+            ],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         for i in range_constexpr(per):
             e = tid + THREADS * i
@@ -1128,7 +1140,10 @@ def load_latq(c):
         t = b // (LAT // 32)
         kb = b % (LAT // 32)
         base = (t * LAT + kb * 32) // 2
-        got = c["poll"]([(c["peer"]["lat_own"], base + j, 1) for j in range(16)])
+        got = c["poll"](
+            [(c["peer"]["lat_own"], base + j, 1) for j in range(16)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
         ws = [got[j][0] for j in range(16)]
         am = fx.Int32(0)
         for w in ws:
@@ -1406,15 +1421,17 @@ def load_inter(c):
     cspecs = [(c["isc"], fx.min(tid + THREADS * i, nc - 1), 1) for i in range(perc)]
     if const_expr(c.get("batch", False) and per + perc <= 2 * POLL_MAX):
         # one round trip once the last ug task landed, not two
-        both = c["poll"](ispecs + cspecs, batch=per + perc)
+        both = c["poll"](
+            ispecs + cspecs, batch=per + perc, wave_agrees=Agrees.OWN_ADDRESS
+        )
         got, gc = both[:per], both[per:]
     else:
-        got, gc = c["poll"](ispecs), None
+        got, gc = c["poll"](ispecs, wave_agrees=Agrees.OWN_ADDRESS), None
     for i in range_constexpr(per):
         if tid + THREADS * i < nw:
             fx.ptr_store(got[i][0], c["interq"] + (tid + THREADS * i))
     if const_expr(gc is None):
-        gc = c["poll"](cspecs)
+        gc = c["poll"](cspecs, wave_agrees=Agrees.OWN_ADDRESS)
     for i in range_constexpr(perc):
         if tid + THREADS * i < nc:
             fx.ptr_store(gc[i][0], c["intsc"] + (tid + THREADS * i))
@@ -1476,7 +1493,8 @@ def poll_inter(c, pick, kb):
             for st in range(W2_STEPS)
             for d in range(4)
         ]
-        + [(c["isc"], pick * UG_GROUPS + st * 4 + kb, 1) for st in range(W2_STEPS)]
+        + [(c["isc"], pick * UG_GROUPS + st * 4 + kb, 1) for st in range(W2_STEPS)],
+        wave_agrees=Agrees.OWN_ADDRESS,
     )
 
 
@@ -1813,7 +1831,8 @@ def stage_h(c, t):
             [
                 (c["sgu"], (t * 2 * SI) // 2 + tid, 1),
                 (c["sgu"], (t * 2 * SI + SI) // 2 + tid, 1),
-            ]
+            ],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         g0, g1 = bf_lo(got[0][0]), bf_hi(got[0][0])
         u0, u1 = bf_lo(got[1][0]), bf_hi(got[1][0])
@@ -1831,7 +1850,8 @@ def stage_h_ordered(c, t):
         [
             (c["sgu"], (t * 2 * SI) // 2 + i, 1),
             (c["sgu"], (t * 2 * SI + SI) // 2 + i, 1),
-        ]
+        ],
+        wave_agrees=Agrees.OWN_ADDRESS,
     )
     gpu.barrier()
     if tid < n:
@@ -1848,7 +1868,10 @@ def load_h(c):
     hrow = SI + gemv.LDS_PAD
     n = s * SI // 2
     per = (n + THREADS - 1) // THREADS
-    got = c["poll"]([(c["h"], fx.min(tid + THREADS * i, n - 1), 1) for i in range(per)])
+    got = c["poll"](
+        [(c["h"], fx.min(tid + THREADS * i, n - 1), 1) for i in range(per)],
+        wave_agrees=Agrees.OWN_ADDRESS,
+    )
     for i in range_constexpr(per):
         pidx = tid + THREADS * i
         t = fx.min(pidx, n - 1) // (SI // 2)
@@ -1976,7 +1999,13 @@ def stage_lnorm(c, j):
         # a dead thread holds a clamped copy of a live one's words: it must not
         # take them; re-armed once the LN rows are out
         sidx = [sent_ix(src, col, t, s, LAT) for src in range(TP)]
-        ws = poll_sent(c["latrs_own"], sidx, [mine] * TP, rearm=False)
+        ws = poll_sent(
+            c["latrs_own"],
+            sidx,
+            [mine] * TP,
+            rearm=False,
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
         lo, hi = bf2_f32(ws[0])
         for src in range_constexpr(1, TP):
             l2, h2 = bf2_f32(ws[src])
@@ -1987,6 +2016,7 @@ def stage_lnorm(c, j):
             c["peer"]["latr_own"],
             lambda src: ((src * s + t) * LAT + col) // 2,
             TP,
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
     lo, hi = bf16_round(lo), bf16_round(hi)
     mark(c, 36)  # lnorm: LATR in
@@ -2006,7 +2036,9 @@ def stage_lnorm(c, j):
             c["put"](c["lmsq"], j * s + t, sq)
     gpu.barrier()
     if mine & (lane < LN_TASKS):
-        v = c["poll"]([(c["lmsq"], lane * s + t, 1)])[0][0]
+        v = c["poll"]([(c["lmsq"], lane * s + t, 1)], wave_agrees=Agrees.OWN_ADDRESS)[
+            0
+        ][0]
         fx.ptr_store(f32_of(v), red + (t * 32 + lane))
     gpu.barrier()
     mark(c, 37)  # lnorm: LMSQ in
@@ -2039,14 +2071,16 @@ def stage_up(c, j):
     if const_expr(c.get("batch", False)):
         # thread 0's two flags in one round trip
         if tid == 0:
-            c["poll"]([(c["lnrdy"], 0, 1), (c["shrdy"], j, 1)])
+            c["poll"](
+                [(c["lnrdy"], 0, 1), (c["shrdy"], j, 1)], wave_agrees=Agrees.ONE_LANE
+            )
         if (tid > 0) & (tid < LN_TASKS):
-            c["poll"]([(c["lnrdy"], tid, 1)])
+            c["poll"]([(c["lnrdy"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     else:
         if tid < LN_TASKS:
-            c["poll"]([(c["lnrdy"], tid, 1)])
+            c["poll"]([(c["lnrdy"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
         if tid == 0:
-            c["poll"]([(c["shrdy"], j, 1)])
+            c["poll"]([(c["shrdy"], j, 1)], wave_agrees=Agrees.ONE_LANE)
     gpu.barrier()
     mark(c, 38)  # up: LNRDY / SHRDY in
     # SHP's word (SHRDY is in) issued ahead of the rows' loads, so its latency
@@ -2112,13 +2146,23 @@ def stage_reduce(c, j):
             # drained this store before XRDY, which the H this CTA polled follows
             pw = ld_i32(prefix, (t * HIDDEN + col) // 2, CM_DEV)
         if const_expr(sent_final):
-            lo, hi = sent_sum(c["finals_own"], col, t, s, HIDDEN, TP, rearm=False)
+            lo, hi = sent_sum(
+                c["finals_own"],
+                col,
+                t,
+                s,
+                HIDDEN,
+                TP,
+                rearm=False,
+                wave_agrees=Agrees.OWN_ADDRESS,
+            )
         else:
             lo, hi = sum_partials(
                 c["poll"],
                 c["peer"]["final_own"],
                 lambda src: ((src * s + t) * HIDDEN + col) // 2,
                 TP,
+                wave_agrees=Agrees.OWN_ADDRESS,
             )
         o_lo, o_hi = lo, hi
         if const_expr(fold):
