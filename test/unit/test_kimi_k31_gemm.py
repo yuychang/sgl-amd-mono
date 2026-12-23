@@ -43,6 +43,11 @@ def test_rows_take_their_own_entry_then_sixteens_then_powers_of_two():
     assert 80 not in gate_up and tile_for(8448, 7168, 78) is gate_up[128]
 
 
+def test_k_stays_in_one_piece_where_aiter_runs_triton():
+    for k, rows in ((1536, range(5, 65)), (4224, range(17, 33))):
+        assert all(tile_for(7168, k, m).one_piece for m in rows), k
+
+
 def test_a_tile_needs_whole_k_tiles_in_every_part():
     tile = gemm.Tile(16, 32, 128, 8, 7, (1, 2, 1))
     assert tile.fits(16, 1024, 7168)

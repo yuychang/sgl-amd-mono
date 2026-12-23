@@ -3,8 +3,8 @@
 exit of the last KDA run and the draft's qkv. With the bits of aiter's launches: the kernels (``tile``, ``band``) are
 ports with the same machine code, and ``TILES`` is its tuned table for these shapes.
 
-Two entries replace aiter's Triton kernel, which adds K in the same order: (7168, 1536) at 32 and 64 rows and
-(7168, 4224) at 32.
+Where aiter runs its Triton kernel, (7168, 1536) up to 64 rows and (7168, 4224) at 17 to 32, these are full tiles too.
+Triton adds K in one piece there, so the tile must (``Tile.one_piece``): parts of K are rounded to bf16 before they add.
 """
 
 from __future__ import annotations
@@ -68,9 +68,9 @@ TILES: dict[tuple[int, int], dict[int, Tile]] = {
     (7168, 1536): {  # layer 0 o_proj
         8: Tile(16, 32, 64, 8, 1, (1, 2, 1)),
         16: Tile(16, 32, 64, 9, 1, (1, 2, 1)),
-        32: Tile(48, 32, 128, 4, 1, (1, 2, 2)),
-        40: Tile(48, 32, 128, 4, 1, (1, 2, 2)),
-        48: Tile(48, 32, 128, 5, 1, (1, 2, 2)),
+        32: Tile(64, 64, 64, 6, 1, (2, 4, 1)),
+        40: Tile(64, 64, 64, 6, 1, (2, 4, 1)),
+        48: Tile(64, 64, 64, 6, 1, (2, 4, 1)),
         64: Tile(64, 64, 64, 6, 1, (4, 2, 1)),
         72: Tile(64, 64, 64, 6, 1, (4, 2, 1)),
         128: Tile(64, 64, 64, 6, 1, (2, 4, 1)),
@@ -102,7 +102,7 @@ TILES: dict[tuple[int, int], dict[int, Tile]] = {
     (7168, 4224): {  # layer 0 down
         8: Tile(16, 32, 128, 6, 1, (1, 2, 1)),
         16: Tile(16, 32, 128, 6, 1, (1, 2, 2)),
-        32: Tile(64, 64, 64, 5, 2, (2, 4, 1)),
+        32: Tile(64, 64, 64, 6, 1, (4, 2, 1)),
         40: Tile(64, 64, 64, 5, 2, (2, 4, 1)),
         48: Tile(64, 96, 128, 3, 3, (4, 2, 1)),
         56: Tile(64, 96, 128, 3, 3, (2, 2, 1)),
