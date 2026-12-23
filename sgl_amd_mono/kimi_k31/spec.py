@@ -17,6 +17,8 @@ attention hands o_proj the same TP-local 12-head core as without it.
 
 from __future__ import annotations
 
+import os
+
 import msgspec
 
 try:
@@ -27,6 +29,10 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 
+# SGLANG_AMD_MONO_K31_PREFILL_ROWS=N: o_proj of prefill batches past 4,096 tokens on row shards (gfx950/rows) in up to
+# N layers, each for 154 MB more a GPU. 0, off, until served.
+PREFILL_ROWS = int(os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_ROWS", "0"))
+
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
         "Feature",
@@ -35,6 +41,7 @@ SGLANG_READS = {
     ),
     "srt/environ.py": ("envs", "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"),
     "srt/models/kimi_k3.py": ("KimiK31ForConditionalGeneration",),
+    "srt/runtime_context.py": ("get_parallel",),
 }
 
 
@@ -107,7 +114,24 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
-    return k3._build(model, hf_config, ctx, use_wide=True)
+    built = k3._build(model, hf_config, ctx, use_wide=True)
+    if PREFILL_ROWS:
+        _install_prefill_rows(model, built.runner.device, ctx.deadline_s)
+    return built
+
+
+def _install_prefill_rows(model, device, deadline_s) -> None:
+    """It was asked for by name, so a setup it does not serve fails the start."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_amd_mono.kimi_k31.gfx950.rows import host
+
+    p = get_parallel()
+    layers = host.choose(k3._backbone(model).layers, PREFILL_ROWS)
+    why = host.refusal(layers, tp_size=p.tp_size, attn_tp_size=p.attn_tp_size)
+    if why is not None:
+        raise RuntimeError(f"SGLANG_AMD_MONO_K31_PREFILL_ROWS: {why}")
+    host.install(layers, p.tp_group, device, deadline_s)
 
 
 SPEC = msgspec.structs.replace(
