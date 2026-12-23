@@ -20,6 +20,7 @@ from sgl_amd_mono.common.ops import (
     CM_SYS,
     bf2_f32,
     bf16_pair,
+    fresh,
     rsrc,
     uniform,
     wait_vmem,
@@ -36,6 +37,12 @@ def _first_load(load_all, first):
     return load_all() if first is None else first
 
 
+def _lane_pending(pred):
+    """Same-address loads can straddle publication. Keep the predicate in a
+    per-lane VGPR so a single current tag cannot release the entire wave."""
+    return fresh(pred.select(fx.Int32(1), fx.Int32(0))) != 0
+
+
 @flyc.jit
 def _spin(load_all, pending, guarded=True, first=None):
     """Re-issue ``load_all`` until ``pending`` clears (``first``: the first load's
@@ -49,7 +56,7 @@ def _spin(load_all, pending, guarded=True, first=None):
     g = guard.current()
     if const_expr(g is None or not guarded):
         v = _first_load(load_all, first)
-        while pending(v):
+        while _lane_pending(pending(v)):
             rocdl.s_sleep(1)
             v = load_all()
         return v
@@ -63,7 +70,7 @@ def _spin(load_all, pending, guarded=True, first=None):
         scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
         t0 = fx.Int64(0)
         polls = fx.Int32(0)
-        while pending(v):
+        while _lane_pending(pending(v)):
             rocdl.s_sleep(1)
             v = load_all()
             polls = uniform(polls + 1)
@@ -92,7 +99,7 @@ def _spin(load_all, pending, guarded=True, first=None):
     # runs from the first check
     t0 = fx.Int64(0)
     polls = fx.Int32(0)
-    while pending(v) & (stop == 0):
+    while _lane_pending(pending(v)) & (stop == 0):
         rocdl.s_sleep(1)
         v = load_all()
         polls = polls + 1
@@ -124,7 +131,7 @@ def _spin_masked(load, pending, gap, first=None):
     v = _first_load(lambda: load(None), first)
     t0 = fx.Int64(0)
     polls = fx.Int32(0)
-    while pending(v):
+    while _lane_pending(pending(v)):
         rocdl.s_sleep(gap)
         v = load(v)
         polls = uniform(polls + 1)
