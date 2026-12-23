@@ -34,6 +34,15 @@ class _Ops:
     def tail(self, *args):
         self.launched.append(("tail", args))
 
+    def front_fits(self):
+        return True
+
+    def front_query(self, *args):
+        self.launched.append(("query", args))
+
+    def front_select(self, *args):
+        self.launched.append(("select", args))
+
 
 @pytest.fixture
 def ops(monkeypatch):
@@ -56,7 +65,7 @@ def _constant(source: str, name: str) -> str:
 
 def test_the_host_and_the_kernels_agree_on_the_layouts():
     src = dcp8.sources()
-    assert set(src) == {"device.h", "select.h", "topk.h", "topk.hip", "tail.hip"}
+    assert set(src) == {"device.h", "select.h", "topk.h", "topk.hip", "front.hip", "tail.hip"}  # fmt: skip
     assert int(_constant(src["device.h"], "kWorld")) == dcp8.WORLD
     assert int(_constant(src["select.h"], "kTopK")) == host.TOPK
     assert int(_constant(src["topk.h"], "kMaxRows")) == host.TOPK_ROWS
@@ -68,6 +77,10 @@ def test_the_host_and_the_kernels_agree_on_the_layouts():
     assert tail["kHeads"] * tail["kHalves"] == host.TAIL_BLOCKS
     assert (tail["kMaxRows"], tail["kMaxWideRows"]) == host.INBOX_ROWS
     assert host.SPLIT_K_ROWS <= tail["kMaxSplitKRows"]
+    front = {n: _constant(src["front.hip"], n) for n in ("kHeads", "kDimK", "kDimQb", "kDimWq", "kNope", "kAbsorbed", "kMaxFrontRows")}  # fmt: skip
+    assert (front["kDimQb"], front["kDimWq"]) == ("kHeads * 192", "32 * 128")
+    assert [int(front[n]) for n in ("kHeads", "kDimK", "kNope", "kAbsorbed")] == [host.HEADS, host.Q_LORA, host.NOPE, host.LATENT]  # fmt: skip
+    assert max(host.FRONT_ROWS) <= int(front["kMaxFrontRows"])
 
 
 def test_a_row_is_split_into_chunks_only_past_what_one_block_holds():
@@ -160,6 +173,78 @@ def test_the_topk_takes_every_row_count_and_context(ops):
     assert topk(**_topk_step(385)) is None and len(ops.launched) == 2
 
 
+# ---------------------------------------------------------------- front
+W_KC = torch.zeros(1, dtype=BF).expand(96, 32, 4, 4, 16, 8)
+
+
+@pytest.fixture
+def front(ops, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    return host.Front(host.TopK(None, 5, torch.device("cpu")))
+
+
+def _query(front, rows, weight, **changed):
+    step = dict(q=torch.zeros(rows, 1536, dtype=BF), weight=weight, w_kc_tiled=W_KC)
+    return front.query(**{**step, **changed})
+
+
+def test_the_topk_after_a_query_fills_its_other_outputs(front, ops):
+    weight = torch.zeros(22528, 1536, dtype=BF)
+    projected = _query(front, 16, weight)
+    assert projected.shape == (16, 22528)
+    slots = front.select(**_topk_step(16, 300))
+    (_, asked), (name, args) = ops.launched
+    assert name == "select" and args[8] is slots and args[13:15] == (512, 5)
+    x, tiled, filled, w_kc, absorbed = args[15:]
+    assert (x, tiled, filled) == asked and filled is projected and w_kc is W_KC
+    assert front.absorbed() is absorbed and absorbed.shape == (16, 96, 512)
+    # handed over once; without a query the select is the top-k alone
+    assert front.absorbed() is None
+    front.select(**_topk_step(16, 300))
+    assert ops.launched[-1][0] == "topk" and front.absorbed() is None
+    # one tiled copy a weight
+    _query(front, 8, weight)
+    assert ops.launched[-1][1][1] is tiled and front.nbytes == 2 * weight.numel()
+
+
+def test_the_tiles_hold_the_operands_of_the_kernels_mfmas():
+    """Lane (r16, k4) of operand o reads columns' row 16 g + r16, K 32 o + 8 k4 + 0 .. 7."""
+    w = torch.arange(32 * 1536).view(32, 1536)
+    tiles = host.tile_weight(w).view(2, 48, 64, 8)
+    for g, o, k4, r16 in ((0, 0, 0, 0), (1, 47, 3, 15), (0, 5, 2, 9)):
+        k = 32 * o + 8 * k4
+        assert torch.equal(tiles[g, o, 16 * k4 + r16], w[16 * g + r16, k : k + 8])
+
+
+def test_a_query_nothing_filled_is_never_read(front):
+    weight = torch.zeros(22528, 1536, dtype=BF)
+    for then in (
+        front.absorbed,
+        lambda: _query(front, 8, weight),
+        lambda: front.select(**_topk_step(16)),
+        lambda: front.select(**_topk_step(8, topk=1024)),
+    ):
+        front._open = None
+        assert _query(front, 8, weight) is not None
+        with pytest.raises(RuntimeError, match="not written yet"):
+            then()
+
+
+def test_a_query_of_another_layout_is_sglangs(front, ops, monkeypatch):
+    weight = torch.zeros(22528, 1536, dtype=BF)
+    for rows in set(range(1, 97)) - host.FRONT_ROWS:
+        assert _query(front, rows, weight) is None
+    assert _query(front, 8, weight, w_kc_tiled=None) is None
+    assert _query(front, 8, weight.float()) is None
+    assert _query(front, 8, weight, q=torch.zeros(8, 1544, dtype=BF)[:, :1536]) is None
+    # a graph would tile the weight at every replay
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert _query(front, 8, weight) is None
+    monkeypatch.setattr(ops, "front_fits", lambda: False)
+    assert _query(front, 8, weight) is None
+    assert not ops.launched and front.absorbed() is None
+
+
 # ---------------------------------------------------------------- the hook
 def _attention():
     return SimpleNamespace(
@@ -178,10 +263,21 @@ def test_one_object_serves_the_three_steps_of_a_layer():
     ]
     assert all(vars(m)[host.HOOK] is launches for m in modules)
     assert launches.topk(local_lens=torch.zeros(8)) is None
+    assert launches.query(q=torch.zeros(8, 1536)) is None
+    assert launches.absorbed() is None
     assert launches.attention(q_nope=torch.zeros(8, 96, 512)) is None
     assert (
         launches.tail(partials=torch.zeros(8, 96, 512)) == "heads" and len(calls) == 1
     )
+
+
+def test_the_front_brings_the_topk(front):
+    launches = host.DsaLaunches(front=front)
+    weight = torch.zeros(22528, 1536, dtype=BF)
+    q = torch.zeros(8, 1536, dtype=BF)
+    assert launches.query(q=q, weight=weight, w_kc_tiled=W_KC) is not None
+    assert launches.topk(**_topk_step(8)).shape == (8, 2048)
+    assert launches.absorbed().shape == (8, 96, 512)
 
 
 def test_the_first_step_of_a_width_says_which_side_runs_it(caplog):

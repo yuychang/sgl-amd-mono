@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The launches of a DSA layer's decode step under DCP8, in HIP C++: ``topk.hip`` selects the rank's share
-of the global top 2048 from its logits, ``tail.hip`` projects, exchanges, combines and gates the
-attention's partials. Both write into memory of the other ranks (``peers.py``)."""
+of the global top 2048 from its logits, ``front.hip`` does so beside the query's projections, ``tail.hip``
+projects, exchanges, combines and gates the attention's partials. Each writes into memory of the other
+ranks (``host.py``)."""
 
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ def sources() -> dict[str, str]:
 
 @functools.cache
 def ops():
-    """``torch.ops`` of the two launches, built at first use: never inside a graph capture."""
+    """``torch.ops`` of the launches, built at first use: never inside a graph capture."""
     from sgl_amd_mono.common.hip_ext import load
 
     return load("sgl_amd_mono_k31_dcp8", sources(), ARCH)

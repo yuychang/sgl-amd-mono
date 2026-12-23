@@ -18,6 +18,8 @@ LAYERS = 8
 TAIL_ROWS = (1, 8, 17, 24, 25, 66, 96, 97, 128, 129, 144)
 # rows, context and the step the scores are rounded to: one chunk a row, several, ties that need the full rows
 TOPK_CASES = ((8, 43520, 0.0), (48, 43520, 0.02), (6, 300000, 0.0), (144, 9000, 0.0))
+# the front's: a block a chunk, and at 1M eight chunks a row, more than its select has blocks from 24 rows on
+FRONT_CASES = ((8, 43520, 0.0), (16, 300000, 0.02), (24, 1048576, 0.0), (32, 1048576, 0.02))  # fmt: skip
 PATTERN = 0xA5
 
 pytestmark = pytest.mark.skipif(
@@ -55,6 +57,14 @@ class _Spoiled:
     def topk(self, *args):
         _spoil(args[8]), _spoil(args[9])
         self._ops.topk(*args)
+
+    def front_query(self, *args):
+        _spoil(args[2])
+        self._ops.front_query(*args)
+
+    def front_select(self, *args):
+        _spoil(args[8]), _spoil(args[9]), _spoil(args[19])
+        self._ops.front_select(*args)
 
 
 def _spoil(t: torch.Tensor) -> None:
@@ -265,7 +275,83 @@ def _check_topk(rank: int, device, cases) -> None:
         assert not _total(_differing(got, sum(want, ()))), f"{name}, spoiled exchange"
 
 
-def _run(rank: int, port: int, tail_rows, topk_cases) -> None:
+def _check_front(rank: int, device, cases) -> None:
+    """The front against SGLang's merged GEMM and w_kc and ``topk.hip``, on the server's order of calls."""
+    from sglang.kernels.ops.gemm.dsa_bmm96_hip import dsa_bmm96_wkc, tile_bmm96_weight
+    from sglang.srt.layers.dcp.layout import get_dcp_lens
+    from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+    from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
+
+    topk = host.TopK(dist.group.WORLD, rank, device)
+    front = host.Front(host.TopK(dist.group.WORLD, rank, device))
+    host.FRONT_ROWS = frozenset(rows for rows, *_ in cases)
+    topk.warm_up(), front.topk.warm_up()
+    gen = torch.Generator(device=device).manual_seed(
+        7
+    )  # the ranks hold the same weights
+    weights = [(torch.randn(22528, 1536, generator=gen, device=device) / 39).to(BF) for _ in range(2)]  # fmt: skip
+    w_kc = tile_bmm96_weight((torch.randn(96, 128, 512, generator=gen, device=device) / 11).to(BF))  # fmt: skip
+    for rows, context, step in cases:
+        width, pages = context // WORLD + 1, -(-context // (64 * WORLD))
+        xs = [torch.empty(rows, 1536, dtype=BF, device=device) for _ in range(LAYERS)]
+        logits = [torch.empty(rows, width, device=device) for _ in range(LAYERS)]
+        lens = [
+            torch.empty(rows, dtype=torch.int32, device=device) for _ in range(LAYERS)
+        ]
+        local = [torch.empty_like(n) for n in lens]
+        table = torch.arange(rows * pages, dtype=torch.int32, device=device).view(rows, pages)  # fmt: skip
+
+        def refill(seed: int) -> None:
+            for i in range(LAYERS):
+                every = torch.Generator(device=device).manual_seed(
+                    1000 * rows + 10 * i + seed
+                )
+                own = torch.Generator(device=device).manual_seed(
+                    1000 * rows + 10 * i + seed + 10**6 * (rank + 1)
+                )
+                xs[i].copy_(torch.randn(rows, 1536, generator=every, device=device))
+                n = torch.randint(context // 3, context + 1, (rows,), generator=every, device=device)  # fmt: skip
+                n[i % rows], n[(i + 1) % rows] = 5 + i, context
+                lens[i].copy_(n), local[i].copy_(get_dcp_lens(lens[i], WORLD, rank))
+                s = torch.randn(rows, width, generator=own, device=device)
+                logits[i].copy_(torch.round(s / step) * step if step else s)
+
+        def select(run, i: int):
+            counts = torch.empty_like(lens[i])
+            slots = run(
+                logits=logits[i], local_lens=local[i], global_lens=lens[i], page_table=table,
+                topk=host.TOPK, page_size=64, out_len=counts,
+            )  # fmt: skip
+            return slots, counts
+
+        def launch(i: int):
+            q = front.query(q=xs[i], weight=weights[i % 2], w_kc_tiled=w_kc)
+            return q, *select(front.select, i), front.absorbed()
+
+        def reference():
+            outs = ()
+            for i, x in enumerate(xs):
+                q = a16w16_linear(x, weights[i % 2])
+                absorbed = q.new_empty(rows, 96, 512)
+                dsa_bmm96_wkc(q[:, : 96 * 192].view(rows, 96, 192)[..., :128], w_kc, absorbed)  # fmt: skip
+                outs += (q, *select(topk, i), absorbed)
+            return outs
+
+        name = f"front rows {rows} context {context} step {step}"
+        _compare(name, launch, reference, refill)
+        want, got = reference(), ()
+        for i in range(LAYERS):
+            _idle()
+            halves = (front.topk.state[:rows].long() + 1) % 2
+            exchange = front.topk.data.bytes.view(2, host.TOPK_ROWS, -1)
+            exchange[halves, torch.arange(rows, device=device)] = PATTERN
+            _idle()
+            got += launch(i)
+        assert not _total(_differing(got, want)), f"{name}, spoiled exchange"
+
+
+def _run(rank: int, port: int, tail_rows, topk_cases, front_cases) -> None:
     from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (  # fmt: skip
         destroy_all_dcp_ll_comms_hip,
         init_dcp_ll_comm_hip,
@@ -286,25 +372,33 @@ def _run(rank: int, port: int, tail_rows, topk_cases) -> None:
             _check_tail(rank, device, comm, tail_rows)
         if topk_cases:
             _check_topk(rank, device, topk_cases)
+        if front_cases:
+            _check_front(rank, device, front_cases)
         _idle()
     finally:
         destroy_all_dcp_ll_comms_hip(group)
         dist.destroy_process_group()
 
 
-def run(tail_rows=TAIL_ROWS, topk_cases=TOPK_CASES) -> None:
+def run(tail_rows=(), topk_cases=(), front_cases=()) -> None:
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
-    torch.multiprocessing.spawn(_run, args=(port, tail_rows, topk_cases), nprocs=WORLD)
+    torch.multiprocessing.spawn(
+        _run, args=(port, tail_rows, topk_cases, front_cases), nprocs=WORLD
+    )
 
 
 def test_the_tail_has_the_bytes_of_the_separate_launches():
-    run(topk_cases=())
+    run(tail_rows=TAIL_ROWS)
 
 
 def test_the_topk_has_the_bytes_of_the_separate_launches():
-    run(tail_rows=())
+    run(topk_cases=TOPK_CASES)
+
+
+def test_the_front_has_the_bytes_of_the_separate_launches():
+    run(front_cases=FRONT_CASES)
 
 
 if __name__ == "__main__":

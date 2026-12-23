@@ -48,6 +48,11 @@ TAIL_BLOCKS = 2 * HEADS
 INBOX_ROWS = (96, 144)
 SPLIT_K_ROWS = 24
 
+# front.hip's shapes: the normed q, then the outputs of q_b (HEADS x 192) and wq_b
+Q_LORA, Q_B, WQ_B, NOPE = 1536, HEADS * 192, 32 * 128, 128
+# the row counts whose bytes and time were checked; the kernel takes 1 to 32
+FRONT_ROWS = frozenset({8, 16, 24, 32})
+
 
 def refusal(attentions, *, dcp_size: int, dcp_comm_backend: str) -> Optional[str]:
     """Why these DSA attentions cannot run the launches, or None; the same on every rank."""
@@ -97,22 +102,40 @@ class TopK:
     ) -> Optional[torch.Tensor]:  # fmt: skip
         """[rows, 2048] int32 local KV slots, the row's own winners first and -1 after them; their counts go to
         ``out_len``."""
-        rows = local_lens.shape[0]
-        if (
-            topk != TOPK
-            or not 0 < rows <= TOPK_ROWS
-            or logits.dtype != torch.float32
-            or page_table.dtype != torch.int32
-            or out_len.dtype != torch.int32
-        ):
+        if not self.serves(local_lens.shape[0], logits, page_table, topk, out_len):
             return None
+        return self.launch(
+            dcp8.ops().topk,
+            logits,
+            local_lens,
+            global_lens,
+            page_table,
+            page_size,
+            out_len,
+        )
+
+    @staticmethod
+    def serves(rows: int, logits, page_table, topk: int, out_len) -> bool:
+        return (
+            topk == TOPK
+            and 0 < rows <= TOPK_ROWS
+            and logits.dtype == torch.float32
+            and page_table.dtype == torch.int32
+            and out_len.dtype == torch.int32
+        )
+
+    def launch(
+        self, op, logits, local_lens, global_lens, page_table, page_size: int, out_len, *more
+    ) -> torch.Tensor:  # fmt: skip
+        """``op`` on the select's arguments and ``more``; the slots."""
+        rows = local_lens.shape[0]
         out = torch.empty((rows, TOPK), dtype=torch.int32, device=logits.device)
         scores = torch.empty(
             (rows, max_chunks(logits.shape[1]), TOPK),
             dtype=torch.float32,
             device=logits.device,
         )
-        dcp8.ops().topk(
+        op(
             logits,
             local_lens.to(torch.int32).contiguous(),
             scores,
@@ -127,6 +150,7 @@ class TopK:
             self.state,
             page_size * dcp8.WORLD,
             self.rank,
+            *more,
         )
         return out
 
@@ -142,6 +166,90 @@ class TopK:
             page_size=64,
             out_len=ints(1),
         )
+
+
+def tile_weight(weight: torch.Tensor) -> torch.Tensor:
+    """[q_b | wq_b] [22528, 1536] in the order front.hip's MFMAs read it."""
+    n = weight.shape[0]
+    tiles = weight.reshape(n // 16, 16, Q_LORA // 32, 4, 8).permute(0, 2, 3, 1, 4)
+    return tiles.contiguous().view(n, Q_LORA)
+
+
+class Front:
+    """``front.hip``: the index query alone, then ``topk``'s launch with q_b and w_kc beside it.
+
+    SGLang asks for the three outputs at three places. ``query`` returns [q_b | wq_b] with only wq_b's columns
+    written; the top-k that must follow writes the others and the absorbed heads, which ``absorbed`` hands over."""
+
+    def __init__(self, topk: TopK) -> None:
+        self.topk = topk
+        self._tiled: dict[int, torch.Tensor] = {}  # by the weight's address
+        self._open = self._absorbed = None
+
+    @property
+    def nbytes(self) -> int:
+        return sum(w.numel() * w.element_size() for w in self._tiled.values())
+
+    def query(self, *, q, weight, w_kc_tiled) -> Optional[torch.Tensor]:
+        """[rows, 22528] for the normed ``q`` [rows, 1536] and ``weight`` [q_b | wq_b]. ``w_kc_tiled``: SGLang's
+        ``tile_bmm96_weight``."""
+        self._none_open("another query")
+        if (
+            q.shape[0] not in FRONT_ROWS
+            or w_kc_tiled is None
+            or w_kc_tiled.shape != (HEADS, LATENT // 16, NOPE // 32, 4, 16, 8)
+            or q.shape[1:] != (Q_LORA,)
+            or weight.shape != (Q_B + WQ_B, Q_LORA)
+            or q.dtype != torch.bfloat16
+            or weight.dtype != torch.bfloat16
+            or not q.is_contiguous()
+            or q.data_ptr() % 16
+            or not dcp8.ops().front_fits()
+        ):
+            return None
+        tiled = self._tiled.get(weight.data_ptr())
+        if tiled is None:
+            # made by the forwards SGLang runs ahead of a graph's capture: a graph would make it at every replay
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            tiled = self._tiled[weight.data_ptr()] = tile_weight(weight)
+        projected = q.new_empty((q.shape[0], Q_B + WQ_B))
+        dcp8.ops().front_query(q, tiled, projected)
+        self._open = q, tiled, projected, w_kc_tiled
+        return projected
+
+    def select(
+        self, *, logits, local_lens, global_lens, page_table, topk: int, page_size: int, out_len
+    ) -> Optional[torch.Tensor]:  # fmt: skip
+        """``TopK``'s call. It finishes the open query, or is the select alone where there is none."""
+        if self._open is None:
+            return self.topk(
+                logits=logits, local_lens=local_lens, global_lens=global_lens, page_table=page_table,
+                topk=topk, page_size=page_size, out_len=out_len,
+            )  # fmt: skip
+        rows = local_lens.shape[0]
+        if rows != self._open[0].shape[0] or not self.topk.serves(
+            rows, logits, page_table, topk, out_len
+        ):
+            self._none_open(f"a top-{topk} of {rows} rows it does not serve")
+        operands, self._open = self._open, None
+        self._absorbed = logits.new_empty((rows, HEADS, LATENT), dtype=torch.bfloat16)
+        return self.topk.launch(
+            dcp8.ops().front_select, logits, local_lens, global_lens, page_table, page_size, out_len,
+            *operands, self._absorbed,
+        )  # fmt: skip
+
+    def absorbed(self) -> Optional[torch.Tensor]:
+        """[rows, 96, 512]: every head's q_b[..., :128] @ w_kc of the last query, once; None if none was taken."""
+        self._none_open("the attention")
+        out, self._absorbed = self._absorbed, None
+        return out
+
+    def _none_open(self, by: str) -> None:
+        if self._open is not None:
+            raise RuntimeError(
+                f"the DCP8 front's q_b columns are not written yet: its top-k has to run ahead of {by}"
+            )
 
 
 class Inbox(NamedTuple):
@@ -228,17 +336,26 @@ class Tail:
 
 
 class DsaLaunches:
-    """The one object SGLang's DSA layer asks at each of its steps under DCP: the index's top-k, the sparse
-    attention over this rank's KV and the tail. A step without a launch returns None."""
+    """The one object SGLang's DSA layer asks at each of its steps under DCP: the query's projections, the index's
+    top-k, the sparse attention over this rank's KV and the tail. A step without a launch returns None."""
 
     def __init__(
         self,
         *,
+        front: Optional[Front] = None,
         topk: Optional[Callable] = None,
         attention: Optional[Callable] = None,
         tail: Optional[Callable] = None,
     ) -> None:
-        self._steps = {"topk": topk, "attention": attention, "tail": tail}
+        self._front = front
+        if front is not None:
+            topk = front.select
+        self._steps = {
+            "query": None if front is None else front.query,
+            "topk": topk,
+            "attention": attention,
+            "tail": tail,
+        }
         self._taken: set[tuple[str, int]] = set()
 
     def install(self, attentions) -> None:
@@ -246,6 +363,12 @@ class DsaLaunches:
             for module in (attn, attn.indexer, attn.attn_mqa_for_dcp_decode):
                 if module is not None:
                     module.__dict__[HOOK] = self
+
+    def query(self, **step):
+        return self._run("query", step["q"].shape[0], step)
+
+    def absorbed(self) -> Optional[torch.Tensor]:
+        return None if self._front is None else self._front.absorbed()
 
     def topk(self, **step):
         return self._run("topk", step["local_lens"].shape[0], step)
@@ -271,9 +394,10 @@ class DsaLaunches:
 
 
 def build(names, group, rank: int, device: torch.device, max_rows: int) -> DsaLaunches:
-    """The launches named ("topk", "tail"), warmed up. Collective over the DCP group, outside any graph capture."""
+    """The launches named ("front", "topk", "tail"), warmed up; the front brings the top-k. Collective over the DCP
+    group, outside any graph capture."""
     steps = {}
-    if "topk" in names:
+    if "topk" in names or "front" in names:
         steps["topk"] = TopK(group, rank, device)
     if "tail" in names:
         steps["tail"] = Tail(group, rank, device, max_rows)
@@ -284,4 +408,6 @@ def build(names, group, rank: int, device: torch.device, max_rows: int) -> DsaLa
         "monokernel: DCP8 DSA launches built: %s",
         ", ".join(f"{n} ({s.nbytes / 2**20:.1f} MiB)" for n, s in steps.items()),
     )
+    if "front" in names:
+        steps["front"] = Front(steps["topk"])
     return DsaLaunches(**steps)
