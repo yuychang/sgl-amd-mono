@@ -41,6 +41,13 @@ Outputs (SGLang reads them through ``_mono_pre``): q [S, 2304] (q_b), latent
 [S, 1536] (g_proj), idx_q [S, 4096] (wq_b), idx_k [S, 128] (wk), idx_w [S, 32]
 (weights_proj). Every rounding follows SGLang's bf16 hand-offs; the GEMV split-K
 order differs.
+
+``pack``: this launch also does SGLang's next one (``indexer_fp4_front_prenorm``), byte
+for byte: the indexer's queries to MXFP4 with their weights, the index keys normed and
+stored in their FP4 pages, the latent KV rows stored in FP8. A query scale covers 32
+columns, two neighbouring wq_b groups, so one CTA takes both and packs them with no
+hand-off. The keys and the KV rows need whole rows: two CTAs that are done early wait for
+them, off the path that ends the launch. idx_q and idx_w are not written then.
 """
 
 from dataclasses import dataclass
@@ -51,17 +58,26 @@ import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common.mx import clamp_fp8, code_ceil, fp4x2, rcp_pow2
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
     bf16_round,
     bf_hi,
     bf_lo,
+    butterfly,
+    div_rn,
+    fp8_pack4,
     hw_rsq,
+    load_ptr64,
     row_sum,
     rsrc,
+    uniform,
+    wave_max,
+    xshfl,
 )
 from sgl_amd_mono.common.plan import (
     BLOCKS,
@@ -138,11 +154,35 @@ H_Q0 = H_SEAM0 + H_SEAM * (NA - S1_EXTRA)
 H_N1 = H_Q0 + 2 * G_Q
 H_N = S2 - H_N1
 H_N_G0 = NCTA1 - 1 - H_N
+# ``pack``: wq_b's groups in pairs, pair p = columns 32 p ..: p on q CTA p (96); PK_SEAM on
+# the last seam CTAs without a stage-1 group, after one q_b group, the others of them keep
+# three q_b groups; PK_LATE from CTA group H_N_G0 on, after that CTA's q_b group
+PK_PAIRS = IQ // (2 * ROWS)  # 128
+PK_THREES = (S2_IQ0 - H_SEAM0 - (NA - S1_EXTRA)) // (H_SEAM - 1)  # 11
+PK_SEAM = NA - S1_EXTRA - PK_THREES  # 7
+PK_LATE = PK_PAIRS - G_Q - PK_SEAM  # 25
+# wk's and weights_proj's groups trade places with the last stage-1 CTAs' (gate groups,
+# which nothing waits for), so that the keys are there early
+PK_SWAP = S1 - S1_WK0  # 10
+PK_KEY_G0 = H_N_G0 - 1  # the stage-1 CTA that norms and stores the keys: one q_b group
+S1_ROPE0 = (QL + KV) // ROWS  # 128, the latent's 4 rope groups
+KV_ROW = 656  # fp8_ds_mla: 512 FP8, 4 fp32 scales, 64 bf16
+# the pack's pointers, a table in the place of ``idx_q``
+PACK_ARGS = (
+    "q_payload", "q_scale", "q_weights", "k_nw", "k_nb", "loc", "k_payload", "k_scale", "kv",
+)  # fmt: skip
+# the lanes' order in SGLang's sum over a key's 128 columns (its bits depend on it)
+K_SUM = (8, 4, 2, 1, 16, 32)
 TL_POINTS = 8  # start, slice / x seen, gate / x in LDS, mix / dot, stage 1, stage 2, q latent, end
 
 # the absorb's tasks on the first seam CTAs: free once the q_b groups are out
 assert S1_EXTRA <= NA and 0 < H_N and G_Q <= H_N_G0 and S3_TASKS <= NA
 assert S2_IQ0 <= H_Q0  # no q_b group on a q CTA (the last to end stage 2)
+assert (
+    H_SEAM0 + H_SEAM * PK_THREES + PK_SEAM == S2_IQ0
+    and 0 < PK_LATE <= NCTA1 - PK_SWAP - H_N_G0
+    and G_Q <= PK_KEY_G0
+)
 
 
 @dataclass(frozen=True)
@@ -159,6 +199,9 @@ class MlaPreBuild:
     # stage 1 / 2's weights (w_qkv, w_g, w_k, w_p, w_qb, w_iq) in MFMA operand
     # tiles (wfmt.tile_bf16): a wave load reads one 1 KB piece; the same bits
     tiled: bool = False
+    pack: bool = False  # the indexer's FP4 pack and the FP8 KV store too
+    k_eps: float = 1e-6  # the indexer's k_norm
+    q_scale: float = 128**-0.5  # the indexer's softmax_scale
 
 
 def scratch_layout(key: MlaPreBuild) -> dict:
@@ -171,6 +214,8 @@ def scratch_layout(key: MlaPreBuild) -> dict:
         "ss": (G_Q + G_KV) * s,  # a q / kv group's rows' sum of squares, a token
         "qrdy": S2_IQ0,  # a q_b group out (stage 3 polls its head's)
     }
+    if key.pack:
+        pairs["krdy"] = IK // ROWS + ROPE // ROWS  # a wk group, then a rope group, out
     lay = pair_layout(pairs.items())
     end = max(o + n for o, n in lay.values())
     lay["x"] = ((end + 15) // 16 * 16, s * HIDDEN * 2)
@@ -189,6 +234,36 @@ _STREAM = fx.Stream(None)
 
 def _st_bf(ptr, i, v, cm=0):
     bo.buffer_store(fx.Float32(v).to(fx.BFloat16), rsrc(ptr), i, cache_modifier=cm)
+
+
+def _st_u8(ptr, i, v):
+    bo.buffer_store(fx.Int32(v).to(fx.Int8), rsrc(ptr), i)
+
+
+def _amax2(a, b):
+    return fx.max(fmath.absf(a), fmath.absf(b))
+
+
+def _fp4_code(amax):
+    """SGLang's MXFP4 scale: the smallest power of two >= max(amax / 6, 1e-4)."""
+    r = div_rn(amax, fx.Float32(6.0), fx.Float32(1.0 / 6.0))
+    return code_ceil(fx.max(r, fx.Float32(1.0e-4)))
+
+
+def _fp4_byte(a, b, code):
+    """``fp4x2``, a zero nibble without its sign."""
+    v = fp4x2(a, b, code)
+    return v & (fx.Int32(0x77) | (((v & 0x77) + 0x77) & 0x88))
+
+
+def _s1_group(c, g):
+    """The stage-1 group of stage-1 CTA ``g`` (past the CTAs: of an extra group's place)."""
+    if const_expr(not c["pack"]):
+        return g
+    at = NCTA1 - PK_SWAP
+    return (g >= S1_WK0).select(
+        g - S1_WK0 + at, ((g >= at) & (g < NCTA1)).select(g - at + S1_WK0, g)
+    )
 
 
 @flyc.jit
@@ -267,9 +342,21 @@ def stage1(c, g, ops):
     if mine & (g >= S1_GATE0) & (g < S1_WK0):
         _st_bf(a["gate"], t * GATE + (g - S1_GATE0) * ROWS + r, v)
     if mine & (g >= S1_WK0) & (g < S1_WP0):
-        _st_bf(a["idx_k"], t * IK + (g - S1_WK0) * ROWS + r, v)
-    if mine & (g >= S1_WP0):
-        _st_bf(a["idx_w"], t * IW + (g - S1_WP0) * ROWS + r, v)
+        _st_bf(
+            a["idx_k"], t * IK + (g - S1_WK0) * ROWS + r, v, CM_DEV if c["pack"] else 0
+        )
+    if const_expr(c["pack"]):
+        if mine & (g >= S1_WP0):
+            # the query weights as SGLang rounds them: bf16(gate heads^-0.5) softmax_scale
+            qw = bf16_round(v * fx.Float32(IW**-0.5)) * fx.Float32(c["q_scale"])
+            bo.buffer_store(
+                qw,
+                rsrc(load_ptr64(a["idx_q"], PACK_ARGS.index("q_weights"))),
+                t * IW + (g - S1_WP0) * ROWS + r,
+            )
+    else:
+        if mine & (g >= S1_WP0):
+            _st_bf(a["idx_w"], t * IW + (g - S1_WP0) * ROWS + r, v)
     # a q / kv group: its 16 rows' squares a token, summed in row order, after
     # the rows are out (consumers read LAT once the sum is there)
     gpu.barrier()
@@ -282,6 +369,11 @@ def stage1(c, g, ops):
         for rr in range_constexpr(1, ROWS):
             tot = tot + fx.ptr_load(red + (tid * ROWS + rr))
         c["put"](c["ss"], g * s + tid, tot)
+    if const_expr(c["pack"]):
+        if (tid == 0) & (g >= S1_WK0) & (g < S1_WP0):
+            c["put"](c["krdy"], g - S1_WK0, fx.Float32(1.0))
+        if (tid == 0) & (g >= S1_ROPE0) & (g < S1_GATE0):
+            c["put"](c["krdy"], IK // ROWS + g - S1_ROPE0, fx.Float32(1.0))
     gpu.barrier()
 
 
@@ -382,8 +474,9 @@ def stage2(c, h, ops):
     v = bf16_round(row_sum(red, r, t))
     if mine & (h < S2_IQ0):
         _st_bf(a["q"], t * QB + h * ROWS + r, v, CM_DEV if c["qn"] else 0)
-    if mine & (h >= S2_IQ0):
-        _st_bf(a["idx_q"], t * IQ + (h - S2_IQ0) * ROWS + r, v)
+    if const_expr(not c["pack"]):  # noqa: SIM102 (traced)
+        if mine & (h >= S2_IQ0):
+            _st_bf(a["idx_q"], t * IQ + (h - S2_IQ0) * ROWS + r, v)
     if const_expr(c["qn"]):
         # the group's rows out before its flag: stage 3 reads them from q
         rocdl.s_waitcnt(vmcnt=0)
@@ -391,6 +484,153 @@ def stage2(c, h, ops):
         if (tid == 0) & (h < S2_IQ0):
             c["put"](c["qrdy"], h, fx.Float32(1.0))
     gpu.barrier()
+
+
+def pair_loads(c, p):
+    """Both groups' weights of wq_b pair ``p`` (past PK_PAIRS: none)."""
+    h = S2_IQ0 + 2 * p
+    return [s2_loads(c, h), s2_loads(c, h + 1)]
+
+
+@flyc.jit
+def stage2_pack(c, p, ops):
+    """wq_b's columns 32 p .. (head p // 4, its chunk p % 4) against the normed q latent in
+    LDS -> MXFP4: a scale a token, 16 bytes a token."""
+    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+    tab = c["args"]["idx_q"]
+    r = tid % ROWS
+    t = fx.min(tid // ROWS, s - 1)
+    v = []
+    for i in range_constexpr(2):
+        acc = gemv.mfmas(lane, wave, c["xl"], QL + LDS_PAD, QL, s, ops[i])
+        fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+        gpu.barrier()
+        v.append(bf16_round(row_sum(red, r, t)))
+        gpu.barrier()
+    # a token's 16 rows of each group are the 16 lanes of a DPP row
+    code = _fp4_code(butterfly(_amax2(v[0], v[1]), (8, 4, 2, 1), fx.max))
+    two = [_fp4_byte(x, xshfl(x, 1), code) for x in v]
+    head, chunk = p // 4, p % 4
+    if (tid < ROWS * s) & (r % 2 == 0):
+        at = (t * IW + head) * 64 + chunk * 16 + r // 2
+        payload = load_ptr64(tab, PACK_ARGS.index("q_payload"))
+        for i in range_constexpr(2):
+            _st_u8(payload, at + 8 * i, two[i])
+    if (tid < ROWS * s) & (r == 0):
+        _st_u8(
+            load_ptr64(tab, PACK_ARGS.index("q_scale")),
+            t * 256 + chunk * 64 + head % 16 * 4 + head // 16,
+            code,
+        )
+
+
+@flyc.jit
+def stage_keys(c):
+    """The index keys: SGLang's k_norm (LayerNorm over 128, fp32, its order of sums), bf16,
+    MXFP4, to each token's place in the pool's pages. A wave a token, two columns a lane."""
+    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    a = c["args"]
+    tab = a["idx_q"]
+    if tid < IK // ROWS:
+        c["poll"]([(c["krdy"], tid, 1)])
+    gpu.barrier()
+    t = fx.min(wave, s - 1)
+    w = fx.Int32(
+        bo.buffer_load(
+            rsrc(a["idx_k"]), t * (IK // 2) + lane, vec_width=1, dtype=T.i32,
+            cache_modifier=CM_DEV,
+        )
+    )  # fmt: skip
+    nw, nb = (
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(load_ptr64(tab, PACK_ARGS.index(n))), 2 * lane, vec_width=2, dtype=T.f32
+            )
+        )
+        for n in ("k_nw", "k_nb")
+    )
+    loc = uniform(
+        bo.buffer_load(
+            rsrc(load_ptr64(tab, PACK_ARGS.index("loc"))), 2 * t, vec_width=1, dtype=T.i32
+        )
+    )
+    inv = fx.Float32(1.0 / IK)
+    x = [bf_lo(w), bf_hi(w)]
+    mean = butterfly(x[0] + x[1], K_SUM) * inv
+    x = [x[0] - mean, x[1] - mean]
+    var = butterfly(x[0] * x[0] + x[1] * x[1], K_SUM) * inv
+    rstd = hw_rsq(var + fx.Float32(c["k_eps"]))
+    y = [
+        bf16_round(fmath.fma(fx.Float32(nw[i]), x[i] * rstd, fx.Float32(nb[i])))
+        for i in range(2)
+    ]
+    code = _fp4_code(butterfly(_amax2(y[0], y[1]), (8, 4, 2, 1), fx.max))
+    byte = _fp4_byte(y[0], y[1], code)
+    # slot 0 is the pool's reserved row
+    if (wave < s) & (loc > 0):
+        page, slot, chunk = loc // 64, loc % 64, lane // 16
+        _st_u8(
+            load_ptr64(tab, PACK_ARGS.index("k_payload")),
+            page * 4096 + chunk * 1024 + slot * 16 + lane % 16,
+            byte,
+        )
+        if lane % 16 == 0:
+            _st_u8(
+                load_ptr64(tab, PACK_ARGS.index("k_scale")),
+                page * 256 + chunk * 64 + slot % 16 * 4 + slot // 16,
+                code,
+            )
+
+
+def _kv_row(c, t):
+    """(token ``t``'s row of the pool's FP8 KV buffer, whether it is stored); t: one a wave."""
+    tab = c["args"]["idx_q"]
+    loc = uniform(
+        bo.buffer_load(
+            rsrc(load_ptr64(tab, PACK_ARGS.index("loc"))), 2 * t, vec_width=1, dtype=T.i32
+        )
+    )
+    return load_ptr64(tab, PACK_ARGS.index("kv")) + fx.Int64(loc) * KV_ROW, loc > 0
+
+
+@flyc.jit
+def store_kv_block(c, t, blk, at, y0, y1):
+    """128 normed columns of a latent KV row -> FP8 under one power-of-two fp32 scale; a wave
+    holds them, ``at`` its lanes' pair."""
+    r = div_rn(
+        wave_max(_amax2(y0, y1)), fx.Float32(448.0), fx.Float32(1.0 / 448.0)
+    )
+    code = code_ceil(fx.max(r, fx.Float32(1.0e-4)))
+    inv = rcp_pow2(code)
+    q0, q1 = clamp_fp8(y0 * inv), clamp_fp8(y1 * inv)
+    pair = fp8_pack4(q0, q1, q0, q1)
+    row, live = _kv_row(c, t)
+    if live:
+        bo.buffer_store(pair.to(fx.Int16), rsrc(row), blk * 64 + at)
+        if at == 0:
+            bo.buffer_store(
+                (code << 23).bitcast(fx.Float32), rsrc(row), KV // 4 + blk
+            )
+
+
+@flyc.jit
+def store_kv_rope(c):
+    """The latent KV rows' 64 rope columns, as they are."""
+    s, lane, wave, tid = c["S"], c["lane"], c["wave"], c["tid"]
+    if tid < ROPE // ROWS:
+        c["poll"]([(c["krdy"], IK // ROWS + tid, 1)])
+    gpu.barrier()
+    t = fx.min(wave, s - 1)
+    w = bo.buffer_load(
+        rsrc(c["lat"]),
+        (t * LATW + QL + KV) // 2 + fx.min(lane, ROPE // 2 - 1),
+        vec_width=1,
+        dtype=T.i32,
+        cache_modifier=CM_DEV,
+    )
+    row, live = _kv_row(c, t)
+    if (wave < s) & (lane < ROPE // 2) & live:
+        bo.buffer_store(w, rsrc(row), (KV + 16) // 4 + lane)
 
 
 @flyc.jit
@@ -500,6 +740,9 @@ def stage_kv(c):
         )
         if tid + THREADS * i < words:
             bo.buffer_store(pair, rsrc(a["k_nope"]), (t * KV + k) // 2)
+        if const_expr(c["pack"]):  # noqa: SIM102 (traced)
+            if tid + THREADS * i < words:
+                store_kv_block(c, t, k // 128, k % 128 // 2, y0, y1)
     gpu.barrier()
 
 
@@ -541,6 +784,7 @@ def build(key: MlaPreBuild):
         f"k3_mono_mla_pre_s{s}_nb{key.nblocks}_w{int(key.write_idx >= 0)}_t{int(key.timeline)}"
         + ("_qn" if key.qn else "")
         + ("_ti" if key.tiled else "")
+        + ("_pk" if key.pack else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -565,6 +809,7 @@ def build(key: MlaPreBuild):
             "lane": tid % 64, "wave": tid // 64, "delta": False, "debug": False,
             "eps": key.eps, "out_eps": key.out_eps, "q_eps": key.q_eps,
             "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False, "tiled": key.tiled,
+            "pack": key.pack, "k_eps": key.k_eps, "q_scale": key.q_scale,
             "qlora_out": False, "qn": key.qn, "put": mb.put, "poll": mb.poll, "red": lds.red.ptr,
             "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "xbuf": scratch + fx.Int64(lay["x"][0]),
@@ -578,7 +823,9 @@ def build(key: MlaPreBuild):
                 "idx_q": idx_q, "idx_k": idx_k, "idx_w": idx_w, "w_kc": w_kc, "qn": qn,
             },
         }  # fmt: skip
-        for region in ("part", "wgt", "msq", "xrdy", "ss", "qrdy"):
+        for region in ("part", "wgt", "msq", "xrdy", "ss", "qrdy") + (
+            ("krdy",) if key.pack else ()
+        ):
             c[region] = sreg(scratch, lay[region][0], region)
         on, tls = key.timeline, lds.tls.ptr
         c["on"], c["tls"] = on, tls
@@ -602,15 +849,35 @@ def build(key: MlaPreBuild):
             if bid < S1_EXTRA:
                 # one of stage 1's 38 groups past the 200 stage-1 CTAs, and no
                 # stage 2: this CTA starts late and its weights take as long
-                ge = bid + NCTA1
+                ge = _s1_group(c, bid + NCTA1)
                 opse = s1_loads(c, ge)
                 load_x(c)
                 stage1(c, ge, opse)
                 stamp(on, tls, tid, 4)
             if bid >= S1_EXTRA:
                 # stage-2 groups alone: in flight until the q groups' squares
-                hs = [H_SEAM0 + (bid - S1_EXTRA) * H_SEAM + i for i in range(H_SEAM)]
-                stage2s(c, hs, [s2_loads(c, h) for h in hs])
+                if const_expr(key.pack):
+                    j = bid - S1_EXTRA
+                    threes = j < PK_THREES
+                    h0 = H_SEAM0 + threes.select(
+                        H_SEAM * j, H_SEAM * PK_THREES + j - PK_THREES
+                    )
+                    p = G_Q + j - PK_THREES
+                    h1 = threes.select(h0 + 1, S2_IQ0 + 2 * p)
+                    opt = [s2_loads(c, h) for h in (h0, h1, h1 + 1)]
+                    load_qlora(c)
+                    stamp(on, tls, tid, 6)
+                    stage2(c, h0, opt[0])
+                    if threes:
+                        stage2(c, h1, opt[1])
+                        stage2(c, h1 + 1, opt[2])
+                    if j >= PK_THREES:
+                        stage2_pack(c, p, opt[1:])
+                else:
+                    hs = [
+                        H_SEAM0 + (bid - S1_EXTRA) * H_SEAM + i for i in range(H_SEAM)
+                    ]
+                    stage2s(c, hs, [s2_loads(c, h) for h in hs])
             if const_expr(key.qn):  # noqa: SIM102 (traced: `and` does not combine traced values)
                 if bid < S3_TASKS:
                     stage3(c, bid, ops3)
@@ -623,22 +890,47 @@ def build(key: MlaPreBuild):
                 load_x(c)
                 stage1(c, g0, ops)
                 stamp(on, tls, tid, 4)
-                hq = [H_Q0 + g0, H_Q0 + G_Q + g0]
-                stage2s(c, hq, [s2_loads(c, h) for h in hq])
+                if const_expr(key.pack):
+                    opq = pair_loads(c, g0)
+                    load_qlora(c)
+                    stamp(on, tls, tid, 6)
+                    stage2_pack(c, g0, opq)
+                else:
+                    hq = [H_Q0 + g0, H_Q0 + G_Q + g0]
+                    stage2s(c, hq, [s2_loads(c, h) for h in hq])
             if g0 >= G_Q:
                 # a kv / rope / gate / indexer group, and a stage-2 group's
                 # weights at launch too; a second one's after its stage 1
-                opn = s1_loads(c, g0)
+                gs = _s1_group(c, g0)
+                opn = s1_loads(c, gs)
                 opn2 = s2_loads(c, g0 - G_Q)
                 load_x(c)
-                stage1(c, g0, opn)
+                stage1(c, gs, opn)
                 stamp(on, tls, tid, 4)
-                if bid == KV_CTA:
-                    stage_kv(c)
-                hn = ((g0 >= H_N_G0) & (g0 < H_N_G0 + H_N)).select(
-                    H_N1 + g0 - H_N_G0, fx.Int32(S2)
-                )
-                stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
+                if const_expr(key.pack):
+                    late = (g0 >= H_N_G0) & (g0 < H_N_G0 + PK_LATE)
+                    pn = late.select(
+                        G_Q + PK_SEAM + g0 - H_N_G0, fx.Int32(PK_PAIRS)
+                    )
+                    opp = pair_loads(c, pn)
+                    load_qlora(c)
+                    stamp(on, tls, tid, 6)
+                    stage2(c, g0 - G_Q, opn2)
+                    if late:
+                        stage2_pack(c, pn, opp)
+                    # what waits for whole rows, once the head's q_b group is out
+                    if g0 == PK_KEY_G0:
+                        stage_keys(c)
+                    if bid == KV_CTA:
+                        stage_kv(c)
+                        store_kv_rope(c)
+                else:
+                    if bid == KV_CTA:
+                        stage_kv(c)
+                    hn = ((g0 >= H_N_G0) & (g0 < H_N_G0 + H_N)).select(
+                        H_N1 + g0 - H_N_G0, fx.Int32(S2)
+                    )
+                    stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
         stamp(on, tls, tid, 5)
         stamp(on, tls, tid, 7)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
@@ -667,15 +959,40 @@ def ptr(t):
     return 0 if t is None else t.data_ptr()
 
 
+def pack_table(key: MlaPreBuild, *, query, k_norm, loc, k_pages, kv):
+    """The pack's pointers on the device (PACK_ARGS). ``query``: payload [S, 32, 64], scale
+    [S, 256] (uint8, its unused tiles zero already) and weights [S, 32] (fp32), written;
+    ``k_norm``: weight and bias (fp32 [128]); ``loc``: int64 [S], a slot a token; ``k_pages``:
+    the pool's FP4 pages [P, 4096] and exponents [P, 256]; ``kv``: its fp8_ds_mla rows."""
+    s = key.tokens
+    payload, scale, weights = query
+    checks = (
+        (payload, (s, IW, 64), torch.uint8), (scale, (s, 256), torch.uint8),
+        (weights, (s, IW), torch.float32), (k_norm[0], (IK,), torch.float32),
+        (k_norm[1], (IK,), torch.float32), (loc, (s,), torch.int64),
+        (k_pages[0], (k_pages[0].shape[0], 4096), torch.uint8),
+        (k_pages[1], (k_pages[0].shape[0], 256), torch.uint8),
+    )  # fmt: skip
+    for name, (t, shape, dtype) in zip(PACK_ARGS, checks):
+        assert tuple(t.shape) == shape and t.dtype == dtype and t.is_contiguous(), (
+            name, tuple(t.shape), t.dtype,
+        )  # fmt: skip
+    assert kv.is_contiguous() and kv.shape[-1] * kv.element_size() == KV_ROW, kv.shape
+    ptrs = [t.data_ptr() for t, _, _ in checks] + [kv.data_ptr()]
+    return torch.tensor(ptrs, dtype=torch.int64, device=payload.device)
+
+
 def mla_pre_launch(
-    key: MlaPreBuild, *, prefix, blocks, w, out, scratch, layer, epoch, tl=None
+    key: MlaPreBuild, *, prefix, blocks, w, out, scratch, layer, epoch, tl=None, pack=None
 ):
     """Host launcher. ``w``: ares_nw, ares_qk, in_nw, w_qkv [2112, 7168], w_g
     [1536, 7168], w_k [128, 7168], w_p [32, 7168], w_qb [2304, 1536], w_iq
     [4096, 1536], q_nw [1536], kv_nw [512] (bf16, contiguous); ``out``: q,
     latent, k_nope, gate, idx_q, idx_k, idx_w (and q_lora, unused here) as the
     module docstring shapes them. ``prefix`` is read, not written, unless the
-    layer is a block-write layer (its bank row)."""
+    layer is a block-write layer (its bank row). ``pack``: ``pack_table``'s, for a
+    ``pack`` build."""
+    assert key.pack == (pack is not None)
     # A block-write layer stores its row at block write_idx; a bank without that
     # block puts the last token's row past the allocation.
     assert key.write_idx < blocks.shape[1], (
@@ -704,7 +1021,8 @@ def mla_pre_launch(
         w["w_qkv"].data_ptr(), w["w_g"].data_ptr(), w["w_k"].data_ptr(), w["w_p"].data_ptr(),
         w["w_qb"].data_ptr(), w["w_iq"].data_ptr(), w["q_nw"].data_ptr(), w["kv_nw"].data_ptr(),
         out["q"].data_ptr(), out["latent"].data_ptr(), out["k_nope"].data_ptr(),
-        ptr(out.get("q_lora")), out["gate"].data_ptr(), out["idx_q"].data_ptr(),
+        ptr(out.get("q_lora")), out["gate"].data_ptr(),
+        (pack if key.pack else out["idx_q"]).data_ptr(),
         out["idx_k"].data_ptr(), out["idx_w"].data_ptr(), ptr(w.get("w_kc")),
         ptr(out.get("qn")), scratch.data_ptr(), layer,
         epoch.data_ptr(), ptr(tl), torch.cuda.current_stream(),
