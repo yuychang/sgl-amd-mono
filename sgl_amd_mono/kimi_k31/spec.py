@@ -132,6 +132,7 @@ def _install_dcp8(model, runner, widths) -> None:
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
     from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial_host
     from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
+    from sgl_amd_mono.kimi_k31.gfx950.dcp8_attention import host as dcp8_attention_host
 
     parallel = get_parallel()
     attentions = [
@@ -152,6 +153,9 @@ def _install_dcp8(model, runner, widths) -> None:
     if "attention" in DCP8:
         served = sparse_partial_host.served_widths(widths, wide.tokens())
         attention = sparse_partial_host.SparsePartial(runner, served).attend
+        if apart := dcp8_attention_host.served_widths(widths, wide.tokens()):
+            launch = dcp8_attention_host.HeadsApart(apart, runner.device)
+            attention = dcp8_attention_host.first_of(launch.attend, attention)
     group = parallel.dcp_group
     host.build(
         DCP8,

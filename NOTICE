@@ -31,6 +31,10 @@ this license:
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
+Portions are adapted from ROCm/aiter (https://github.com/ROCm/aiter): the DCP8
+sparse attention past 24 rows (``kimi_k31/gfx950/dcp8_attention``), distributed
+under the same MIT License with the same copyright holder; its header names it.
+
 Portions are adapted from vllm-project/vllm (https://github.com/vllm-project/vllm):
 the GLM-5.3-Flash decoder-layer kernel, which vLLM adapted from ROCm/aiter
 (https://github.com/ROCm/aiter, Copyright (c) 2025 FlyDSL Project Contributors),
