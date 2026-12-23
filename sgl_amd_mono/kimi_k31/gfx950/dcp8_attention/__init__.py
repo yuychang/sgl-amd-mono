@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The sparse attention of a DSA layer's decode step under DCP8 past 24 rows, in HIP C++: ``attention.hip`` puts a row's
-heads on several compute units and writes the bytes of SGLang's launches (``host.py``). A library of its own: the other
-DCP8 launches keep their build."""
+"""The sparse attention of a DSA layer's decode step under DCP8 past 24 rows, in HIP C++: a row's heads on several
+compute units (``attention.hip``), and there each head's work on several waves (``roles.hip``). Both write the bytes of
+SGLang's launches (``host.py``). A library of its own: the other DCP8 launches keep their build."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def sources() -> dict[str, str]:
     include = Path(next(iter(aiter.__path__))).resolve().parent / "csrc" / "include"
     here = Path(__file__).resolve().parent
     return {
-        "attention.hip": (here / "attention.hip").read_text(),
+        **{n: (here / n).read_text() for n in ("attention.hip", "roles.hip", "mla.h")},
         "device.h": dcp8.sources()["device.h"],
         **{name: (include / name).read_text() for name in OPUS},
     }
@@ -28,7 +28,7 @@ def sources() -> dict[str, str]:
 
 @functools.cache
 def ops():
-    """``torch.ops`` of the launch, built at first use: never inside a graph capture."""
+    """``torch.ops`` of the launches, built at first use: never inside a graph capture."""
     from sgl_amd_mono.common.hip_ext import load
 
     return load("sgl_amd_mono_k31_dcp8_attention", sources(), dcp8.ARCH)
