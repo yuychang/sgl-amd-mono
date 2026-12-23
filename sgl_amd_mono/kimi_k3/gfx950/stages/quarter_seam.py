@@ -131,7 +131,7 @@ def _loads(c, t, q):
     }
     if not c.get("reset", False):  # else the prefix restarts at the attention's output
         pre_in = a["prefix_in"] if "prefix_in" in a else a["prefix"]
-        got["pre"] = ld(pre_in, t * HIDDEN + col)
+        got["pre"] = ld(pre_in, t * HIDDEN + col, CM_DEV if c.get("stream_dev", False) else 0)
     # every load is out before the first is waited for: the scheduler keeps to the barrier, and the opaque
     # moves keep the two words only the sums use from being loaded in the sums' branch
     rocdl.sched_barrier(0)

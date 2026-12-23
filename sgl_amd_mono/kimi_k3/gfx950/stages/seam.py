@@ -251,6 +251,8 @@ def slice_loads_split(c, task):
             (t * HIDDEN + col) // 2,
             vec_width=2,
             dtype=T.i32,
+            # a run's updated prefix comes from another seam's CTA (``kda_run``)
+            cache_modifier=CM_DEV if c.get("stream_dev", False) else 0,
         )
     )
     return {
@@ -301,7 +303,8 @@ def stage_slice_prefix(c, task, ld):
     s, ns, nb, lane, tid = c["S"], c["NS"], c["NB"], c["lane"], c["tid"]
     a = c["args"]
     reset = c.get("reset", False)
-    pre_cm = CM_DEV if c.get("fold", False) else 0
+    pre_cm = CM_DEV if c.get("fold", False) or c.get("stream_dev", False) else 0
+    bank_cm = CM_DEV if c.get("bank_dev", False) else 0
     live = tid < s * QC
     t = fx.min(tid // QC, s - 1)
     qd = tid % QC
@@ -326,6 +329,7 @@ def stage_slice_prefix(c, task, ld):
                 bf4_words(pre),
                 rsrc(a["blocks"]),
                 (t * a["blk_sm"] + c["write_idx"] * a["blk_sr"] + col) // 2,
+                cache_modifier=bank_cm,
             )
     v = [live.select(pre[j], fx.Float32(0.0)) for j in range(4)]
     w, q = _f4(ld["w"]), _f4(ld["q"])
