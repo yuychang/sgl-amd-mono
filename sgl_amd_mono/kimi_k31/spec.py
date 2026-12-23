@@ -30,7 +30,8 @@ from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
 
-# SGLANG_AMD_MONO_K31_DCP8=topk,tail: at DCP8, these launches of gfx950/dcp8 in place of SGLang's. Off until served.
+# SGLANG_AMD_MONO_K31_DCP8=scores,topk,tail: at DCP8, these launches in place of SGLang's own and AITER's. Off until
+# served.
 DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
 
 SGLANG_READS = {
@@ -46,6 +47,11 @@ SGLANG_READS = {
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "dcp_comm_backend",
     ),
+    "srt/mem_cache/allocation_sizing.py": (
+        "get_req_to_token_row_width",
+        "get_req_to_token_row_width(context_len)",
+    ),
+    "srt/configs/model_config.py": ("hf_text_config", "context_len"),
 }
 
 
@@ -120,16 +126,19 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 def _build(model, hf_config, ctx):
     built = k3._build(model, hf_config, ctx, use_wide=True)
     if DCP8:
-        _install_dcp8(model, built.runner, ctx.widths)
+        context = k3._text_config(hf_config).context_len
+        _install_dcp8(model, built.runner, ctx.widths, context)
     return built
 
 
-def _install_dcp8(model, runner, widths) -> None:
+def _install_dcp8(model, runner, widths, context: int) -> None:
     """The DCP8 launches on every DSA layer, whichever backbone runs the step. They were asked for by name, so a
     setup they do not serve fails the start."""
+    from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k31.gfx950 import dcp8, dsa_scores
     from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
 
     parallel = get_parallel()
@@ -138,9 +147,10 @@ def _install_dcp8(model, runner, widths) -> None:
         for layer in k3._backbone(model).layers
         if not k1_mod._is_kda_layer(layer)
     ]
-    unknown = set(DCP8) - {"topk", "tail"}
+    unknown = set(DCP8) - {"scores", "topk", "tail"}
     why = f"no launch {sorted(unknown)}" if unknown else None
     why = why or host.refusal(
+        DCP8,
         attentions,
         dcp_size=parallel.attn_dcp_size,
         dcp_comm_backend=parallel.dcp_comm_backend,
@@ -148,8 +158,16 @@ def _install_dcp8(model, runner, widths) -> None:
     if why is not None:
         raise RuntimeError(f"SGLANG_AMD_MONO_K31_DCP8: {why}")
     group = parallel.dcp_group
+    # a captured graph's block table covers the whole request row, a column a page of every rank
+    span = dsa_scores.PAGE * dcp8.WORLD
     host.build(
-        DCP8, group.cpu_group, group.rank_in_group, runner.device, max(widths)
+        DCP8,
+        group.cpu_group,
+        group.rank_in_group,
+        runner.device,
+        max(widths),
+        tokens=wide.tokens(),
+        columns=-(-get_req_to_token_row_width(context) // span),
     ).install(attentions)
 
 

@@ -15,6 +15,7 @@ import torch
 
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.kimi_k31.gfx950 import dcp8
+from sgl_amd_mono.kimi_k31.gfx950.dsa_scores import Scores
 
 logger = logging.getLogger(__name__)
 
@@ -49,13 +50,19 @@ INBOX_ROWS = (96, 144)
 SPLIT_K_ROWS = 24
 
 
-def refusal(attentions, *, dcp_size: int, dcp_comm_backend: str) -> Optional[str]:
+def refusal(
+    names, attentions, *, dcp_size: int, dcp_comm_backend: str
+) -> Optional[str]:
     """Why these DSA attentions cannot run the launches, or None; the same on every rank."""
     from importlib import import_module
 
     for name in HOOKED:
         if f'"{HOOK}"' not in inspect.getsource(import_module(name)):
             return f"{name} takes no plugin launches"
+    if "scores" in names and ".scores(" not in inspect.getsource(
+        import_module(HOOKED[0])
+    ):
+        return f"{HOOKED[0]} scores the index itself"
     if dcp_size != dcp8.WORLD:
         return f"DCP size {dcp_size}, the launches are laid out for {dcp8.WORLD}"
     if dcp_comm_backend != "a2a":
@@ -228,17 +235,23 @@ class Tail:
 
 
 class DsaLaunches:
-    """The one object SGLang's DSA layer asks at each of its steps under DCP: the index's top-k, the sparse
-    attention over this rank's KV and the tail. A step without a launch returns None."""
+    """The one object SGLang's DSA layer asks at each of its steps under DCP: the index's scores and their top-k, the
+    sparse attention over this rank's KV and the tail. A step without a launch returns None."""
 
     def __init__(
         self,
         *,
+        scores: Optional[Callable] = None,
         topk: Optional[Callable] = None,
         attention: Optional[Callable] = None,
         tail: Optional[Callable] = None,
     ) -> None:
-        self._steps = {"topk": topk, "attention": attention, "tail": tail}
+        self._steps = {
+            "scores": scores,
+            "topk": topk,
+            "attention": attention,
+            "tail": tail,
+        }
         self._taken: set[tuple[str, int]] = set()
 
     def install(self, attentions) -> None:
@@ -246,6 +259,9 @@ class DsaLaunches:
             for module in (attn, attn.indexer, attn.attn_mqa_for_dcp_decode):
                 if module is not None:
                     module.__dict__[HOOK] = self
+
+    def scores(self, **step):
+        return self._run("scores", step["query"].shape[0], step)
 
     def topk(self, **step):
         return self._run("topk", step["local_lens"].shape[0], step)
@@ -270,9 +286,14 @@ class DsaLaunches:
         return out
 
 
-def build(names, group, rank: int, device: torch.device, max_rows: int) -> DsaLaunches:
-    """The launches named ("topk", "tail"), warmed up. Collective over the DCP group, outside any graph capture."""
+def build(
+    names, group, rank: int, device: torch.device, max_rows: int, *, tokens: int, columns: int
+) -> DsaLaunches:  # fmt: skip
+    """The launches named ("scores", "topk", "tail"), warmed up. Collective over the DCP group, outside any graph
+    capture. ``tokens``: rows a request; ``columns``: pages of this rank a request's block table holds."""
     steps = {}
+    if "scores" in names:
+        steps["scores"] = Scores(tokens, max_rows // tokens, columns, device)
     if "topk" in names:
         steps["topk"] = TopK(group, rank, device)
     if "tail" in names:
