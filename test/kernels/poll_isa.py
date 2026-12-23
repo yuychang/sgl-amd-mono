@@ -390,6 +390,13 @@ def builds():
         from sgl_amd_mono.kimi_k31.gfx950.dsa16 import selector
 
         out["index16"] = lambda: selector.build(pair.pair_plan(16, pair.PAIR_WIDTH))
+    if find_spec("sgl_amd_mono.kimi_k3.gfx950.attention.sparse_partial"):
+        from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial as sp
+
+        for rows in (8, 16, 24, 32):  # a CTA's head tiles differ; 32 takes two rounds
+            out[f"dcp8-sparse-{rows}"] = lambda rows=rows: sp.build(
+                sp.SparsePartialBuild(rows=rows)
+            )
     if find_spec("sgl_amd_mono.kimi_k3.gfx950.stages.quarter_seam"):
         from sgl_amd_mono.kimi_k3.gfx950 import kda_run
 
