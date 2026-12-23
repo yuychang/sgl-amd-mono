@@ -27,6 +27,14 @@ PINNED = {
 }
 
 
+# Digests with an open SGLang pull request applied, read like the pinned ones. Such a pull
+# request can be served before it merges; once it has, its digest replaces the pinned one.
+# sgl-project/sglang#52503 (the draft reads the prefix stream) rewords one comment in the
+# backbone. What it changes is KimiK3LinearModel._dspark_capture_stream: Wide.backbone
+# calls it, and a KDA launch that captures the layer before it follows the same switch.
+IN_REVIEW = {("KimiK3LinearModel", "forward"): "a9385e183bdc3ce5"}
+
+
 def _digest(cls: str, method: str) -> str:
     src = inspect.getsource(getattr(getattr(kimi_k3, cls), method))
     return hashlib.sha256(src.encode()).hexdigest()[:16]
@@ -38,7 +46,7 @@ def _digest(cls: str, method: str) -> str:
 def test_the_served_forward_has_not_drifted(cls, method):
     want, mirror = PINNED[cls, method]
     got = _digest(cls, method)
-    assert got == want, (
+    assert got in (want, IN_REVIEW.get((cls, method))), (
         f"{cls}.{method} changed ({want} -> {got}). sgl_amd_mono/kimi_k31's "
         f"{mirror} reproduces it: read the diff, update {mirror} if a routed "
         f"verify step is affected, then put {got} here."
