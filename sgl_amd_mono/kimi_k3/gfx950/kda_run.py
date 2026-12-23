@@ -41,7 +41,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from sgl_amd_mono.common.launch import _run_compiled
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64, T
