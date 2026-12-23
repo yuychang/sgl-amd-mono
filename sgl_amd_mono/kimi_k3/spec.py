@@ -124,6 +124,10 @@ KDA_LAYER = os.environ.get("SGLANG_AMD_MONO_K3_KDA_LAYER", "0") == "1"
 # SGLANG_AMD_MONO_K3_KDA_X_DIRECT=1: that launch's KDA tasks read x from memory straight into
 # LDS (KdaLayerBuild.x_direct), the same bits. Nothing without KDA_LAYER.
 KDA_X_DIRECT = os.environ.get("SGLANG_AMD_MONO_K3_KDA_X_DIRECT", "0") == "1"
+# SGLANG_AMD_MONO_K3_MLP_SEAM=1: the 8-row launches run the MLP's residual seam with four CTAs a row
+# (gfx950/stages/quarter_seam.py) in every layer that writes no bank row. The updated prefix, the bank and the
+# KDA state keep their bits; the MLP's x is summed in another order, so the layer's output does not.
+MLP_SEAM = os.environ.get("SGLANG_AMD_MONO_K3_MLP_SEAM", "0") == "1"
 DCP_SIZES = (1, 8)
 
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``:
@@ -1253,6 +1257,17 @@ def _k2_blocks(layer) -> int:
     return layer.prev_valid_blocks + int(layer.is_block_write_layer)
 
 
+def _k2_opt(layer, rows: int) -> int:
+    """This layer's K2 options. A bank-writing layer keeps the 56-column seam: its attention seam stores the bank
+    row that the MLP seam reads back in the same launch, and only the same CTA sees that store for certain."""
+    from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
+
+    opt = k2.K2_OPT if K2_OPT is None else int(K2_OPT)
+    if MLP_SEAM and rows == MAX_ROWS and not layer.is_block_write_layer:
+        opt |= k2.OPT_QUARTERS
+    return opt
+
+
 def _weights(layer, i: int, rows: int, runner) -> _Layer:
     """This layer's build key at one launch width. The weights themselves are
     read in place at launch, so nothing is packed or copied here."""
@@ -1273,7 +1288,7 @@ def _weights(layer, i: int, rows: int, runner) -> _Layer:
             out_eps=layer.post_attention_layernorm.variance_epsilon,
             ln_eps=moe.routed_expert_norm.variance_epsilon,
             reset=layer.is_block_write_layer,
-            opt=k2.K2_OPT if K2_OPT is None else int(K2_OPT),
+            opt=_k2_opt(layer, rows),
             guint=_gu_interleaved(moe),
             ofmt=ofmt,
             fault_site=runner.fault_site,

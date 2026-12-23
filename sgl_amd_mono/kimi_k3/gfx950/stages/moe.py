@@ -79,6 +79,7 @@ from sgl_amd_mono.common.ops import (
     wave_sum,
     wave_umax,
     write_lane_i32,
+    wait_vmem,
 )
 from sgl_amd_mono.common.plan import (
     BLOCKS,
@@ -1859,7 +1860,7 @@ def load_h(c):
 
 
 @flyc.jit
-def stage_sdown(c, j, ops):
+def stage_sdown(c, j, ops, settle=False):
     """Shared down rows 16 j .. (K 768) against h in LDS (``load_h``): bf16
     partial -> SHP (this rank's up columns) or every rank's FINAL."""
     sent_final = c.get("sent_final", False)
@@ -1867,6 +1868,8 @@ def stage_sdown(c, j, ops):
     hrow = SI + gemv.LDS_PAD
     acc = gemv.mfmas(lane, wave, c["xl"], hrow, SI, s, ops)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+    if const_expr(settle):
+        wait_vmem()  # the next task's weights, before this one's pushes (``oproj.stage_o``)
     gpu.barrier()
     lo = c["rank"] * UP_TASKS
     mine = (j >= lo) & (j < lo + UP_TASKS)
@@ -1917,6 +1920,7 @@ def run_sdown_first(c, bid, w_sd):
     lo = c["rank"] * UP_TASKS
     nsd = BLOCKS - DOWN_TASKS  # 32
     assert UP_TASKS <= 2 * nsd
+    settle = c.get("settle", False)
     if bid >= DOWN_TASKS:
         k0 = bid - DOWN_TASKS
         k1 = fx.min(k0 + nsd, UP_TASKS - 1)
@@ -1925,7 +1929,7 @@ def run_sdown_first(c, bid, w_sd):
         ops0 = gemv.loads(c["lane"], c["wave"], w_sd, j0 * ROWS, SI)
         ops1 = gemv.loads(c["lane"], c["wave"], w_sd, j1 * ROWS, SI)
         load_h(c)
-        stage_sdown(c, j0, ops0)
+        stage_sdown(c, j0, ops0, settle=settle)
         if k0 + nsd < UP_TASKS:
             stage_sdown(c, j1, ops1)
 
@@ -1937,18 +1941,21 @@ def run_sdown_rest(c, bid, w_sd):
     up critical path. A task's weights are issued a task ahead, the first
     before H is polled."""
     r0 = LN0 + LN_TASKS  # 84: past the lnorm / up CTAs
+    settle = c.get("settle", False)
     if bid >= r0:
         lo = c["rank"] * UP_TASKS
         k = UP_TASKS + bid - r0
         ops = gemv.loads(c["lane"], c["wave"], w_sd, (k + lo) % SD_TASKS * ROWS, SI)
         load_h(c)
+        if const_expr(settle):
+            wait_vmem()  # the first task's weights, in before H: else every pass of the loop asks again
         while k < SD_TASKS:
             nxt = k + BLOCKS - r0
             # past the last task: zero-range loads, no memory traffic
             live = (nxt < SD_TASKS).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
             jn = (fx.min(nxt, SD_TASKS - 1) + lo) % SD_TASKS
             ops_n = gemv.loads(c["lane"], c["wave"], w_sd, jn * ROWS, SI, nbytes=live)
-            stage_sdown(c, (k + lo) % SD_TASKS, ops)
+            stage_sdown(c, (k + lo) % SD_TASKS, ops, settle=settle)
             k = nxt
             ops = ops_n
 
