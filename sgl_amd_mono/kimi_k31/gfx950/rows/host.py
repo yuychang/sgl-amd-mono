@@ -40,11 +40,16 @@ COPY_BLOCKS = READ_BLOCKS = 128
 
 
 def choose(layers, count: int) -> list:
-    """Up to ``count`` of the layers that leave their attention output on row shards, the DSA layers first: their
-    reduce-scatter takes longer (504 us beside a KDA layer's 476 at 12,288 tokens)."""
+    """Up to ``count`` of the layers that leave their attention output on row shards and are not already on them
+    (``dsa.py``), the DSA layers first: their reduce-scatter takes longer (504 us beside a KDA layer's 476 at 12,288
+    tokens)."""
     from sgl_amd_mono.kimi_k3.gfx950 import k1
 
-    mine = [x for x in layers if x.__dict__.get("_row_shards") is not None]
+    mine = [
+        x
+        for x in layers
+        if x.__dict__.get("_row_shards") is not None and HOOK not in x.__dict__
+    ]
     return sorted(mine, key=k1._is_kda_layer)[:count]
 
 

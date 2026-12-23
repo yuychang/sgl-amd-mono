@@ -32,6 +32,9 @@ from sgl_amd_mono.kimi_k31 import wide
 # SGLANG_AMD_MONO_K31_PREFILL_ROWS=N: o_proj of prefill batches past 4,096 tokens on row shards (gfx950/rows) in up to
 # N layers, each for 176 MB more a GPU. 0, off, until served.
 PREFILL_ROWS = int(os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_ROWS", "0"))
+# SGLANG_AMD_MONO_K31_PREFILL_DSA_ROWS=1: the whole attention of every DSA layer on row shards in the same batches
+# (gfx950/rows/dsa.py), for 352 MB more a layer and GPU. PREFILL_ROWS then counts KDA layers. 0, off, until served.
+PREFILL_DSA_ROWS = os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_DSA_ROWS", "0") == "1"
 
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
@@ -115,6 +118,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 def _build(model, hf_config, ctx):
     built = k3._build(model, hf_config, ctx, use_wide=True)
+    if PREFILL_DSA_ROWS:
+        _install_prefill_dsa_rows(model, built.runner.device)
     if PREFILL_ROWS:
         _install_prefill_rows(model, built.runner.device, ctx.deadline_s)
     return built
@@ -132,6 +137,23 @@ def _install_prefill_rows(model, device, deadline_s) -> None:
     if why is not None:
         raise RuntimeError(f"SGLANG_AMD_MONO_K31_PREFILL_ROWS: {why}")
     host.install(layers, p.tp_group, device, deadline_s)
+
+
+def _install_prefill_dsa_rows(model, device) -> None:
+    """As ``_install_prefill_rows``: it fails the start rather than run without."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_amd_mono.kimi_k3.gfx950 import k1
+    from sgl_amd_mono.kimi_k31.gfx950.rows import dsa, host
+
+    p = get_parallel()
+    every = k3._backbone(model).layers
+    layers = [x for x in host.choose(every, len(every)) if not k1._is_kda_layer(x)]
+    why = host.refusal(layers, tp_size=p.tp_size, attn_tp_size=p.attn_tp_size)
+    why = why or dsa.refusal(layers)
+    if why is not None:
+        raise RuntimeError(f"SGLANG_AMD_MONO_K31_PREFILL_DSA_ROWS: {why}")
+    dsa.install(layers, p.tp_group, device)
 
 
 SPEC = msgspec.structs.replace(
