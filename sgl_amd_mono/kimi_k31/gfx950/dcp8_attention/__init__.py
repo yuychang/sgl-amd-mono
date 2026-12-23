@@ -20,7 +20,7 @@ def sources() -> dict[str, str]:
     include = Path(next(iter(aiter.__path__))).resolve().parent / "csrc" / "include"
     here = Path(__file__).resolve().parent
     return {
-        "attention.hip": (here / "attention.hip").read_text(),
+        **{n: (here / n).read_text() for n in ("attention.hip", "mla.h")},
         "device.h": dcp8.sources()["device.h"],
         **{name: (include / name).read_text() for name in OPUS},
     }

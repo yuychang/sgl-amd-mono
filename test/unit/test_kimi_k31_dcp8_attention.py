@@ -88,8 +88,9 @@ def test_the_present_kernel_still_gets_every_other_step(launched):
 
 def test_a_library_of_its_own_with_aiters_headers():
     src = dcp8_attention.sources()
-    assert set(src) == {"attention.hip", "device.h", *dcp8_attention.OPUS} and "attention.hip" not in dcp8.sources()
-    text = src["attention.hip"]
+    own = {"attention.hip", "mla.h"}
+    assert set(src) == {"device.h", *own, *dcp8_attention.OPUS} and not own & set(dcp8.sources())
+    text = src["mla.h"]
     for name, value in (("Q_TILE_SIZE_", host.WAVE_HEADS), ("NUM_WARPS_", 8)):
         assert int(re.search(rf"int {name} = (\d+)", text)[1]) == value
     assert int(re.search(r"kRowBytes = (\d+)", text)[1]) == host.KV_BYTES
