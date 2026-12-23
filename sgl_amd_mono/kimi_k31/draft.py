@@ -59,11 +59,18 @@ from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.kimi_k31.gfx950 import draft_post_mlp as dpm
+from sgl_amd_mono.kimi_k31.gfx950 import draft_qkv
 
 logger = logging.getLogger(__name__)
 
 TP = dpm.TP
 NUM_LAYERS = 5
+# SGLANG_AMD_MONO_K31_DRAFT_MARKOV=1: the Markov block's steps, five launches each, as one launch
+# (gfx950/draft_markov.py). Off until it is served.
+MARKOV = os.environ.get("SGLANG_AMD_MONO_K31_DRAFT_MARKOV", "0") == "1"
+# SGLANG_AMD_MONO_K31_DRAFT_KV_STORE=1: a layer's norm and rotary launch also casts K and V to FP8
+# and stores them, in place of three more launches (gfx950/draft_qkv.py). Same bits. Off until it is served.
+KV_STORE = os.environ.get("SGLANG_AMD_MONO_K31_DRAFT_KV_STORE", "0") == "1"
 
 DRAFT_CONFIG = dict(
     model_type="qwen3",
@@ -380,7 +387,13 @@ SGLANG_READS = {
         "next_token_logits",
         "hidden_states",
     ),
+    "srt/model_executor/forward_context.py": ("get_attn_backend",),
+    "srt/layers/attention/base_attn_backend.py": (
+        "get_fused_kv_write_buffers",
+        "resolve",
+    ),
     "srt/runtime_context.py": (
+        "get_exec",
         "get_parallel",
         "get_spec",
         "tp_size",
@@ -1048,10 +1061,52 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return reasons
 
 
-def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Tensor:
-    """Run ``DFlashAttention`` up to (excluding) ``o_proj``, returning local ``[m, KO]``."""
+def _kv_cache_rows(attn, forward_batch):
+    """(K cache, V cache, a row for each token) where the attention backend would store this
+    layer's K and V, or None where only the backend can."""
+    if (
+        not KV_STORE
+        or not attn.save_kv_cache
+        or attn.v_scale is not None
+        or attn.rotary_emb.cos_sin_cache.dtype != torch.float32
+        or (attn.num_heads, attn.num_kv_heads, attn.head_dim)
+        != (draft_qkv.HEADS_Q, draft_qkv.HEADS_K, draft_qkv.HEAD_DIM)
+    ):
+        return None
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
+    buffers = backend.get_fused_kv_write_buffers(attn.attn, forward_batch)
+    if buffers is None or buffers[0].dtype != torch.float8_e4m3fn:
+        return None
+    return buffers
+
+
+def _attn_pre_o_proj(
+    attn, positions, hidden_states, forward_batch
+) -> tuple[torch.Tensor, bool]:
+    """Run ``DFlashAttention`` up to (excluding) ``o_proj``: its local ``[m, KO]``, and
+    whether the norm kernel stored K and V."""
     qkv, _ = attn.qkv_proj(hidden_states)
-    if attn.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
+    by_table = attn.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16
+    cached = _kv_cache_rows(attn, forward_batch) if by_table else None
+    if cached is not None:
+        q = qkv.new_empty((qkv.shape[0], attn.q_size))
+        k_cache, v_cache, cache_rows = cached
+        draft_qkv.norm_rope_store(
+            qkv,
+            positions,
+            attn.q_norm.weight,
+            attn.k_norm.weight,
+            attn.rotary_emb.cos_sin_cache,
+            eps=attn.q_norm.variance_epsilon,
+            q_out=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            rows=cache_rows,
+        )
+        _, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+    elif by_table:
         from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 
         kv_out = (
@@ -1086,8 +1141,9 @@ def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Ten
             allow_inplace=not attn.use_gemma_norm,
         )
         q, k = attn.rotary_emb(positions, q, k)
-    kwargs = {} if attn.save_kv_cache else {"save_kv_cache": False}
-    return attn.attn(q, k, v, forward_batch, **kwargs)
+    save = attn.save_kv_cache and cached is None
+    kwargs = {} if save else {"save_kv_cache": False}
+    return attn.attn(q, k, v, forward_batch, **kwargs), cached is not None
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -1340,18 +1396,32 @@ class _Draft:
         self.runner = runner
         self._layers = tuple(model.layers) if layers is None else tuple(layers)
         self._reported_keys = set()
+        self._kv_stores: dict[int, int] = {}
+        self._all_captured = False
 
-    def _report_capture(self, key):
-        if not torch.cuda.is_current_stream_capturing() or key in self._reported_keys:
+    def _report_capture(self, key, kv_stores: int):
+        if not torch.cuda.is_current_stream_capturing():
             return
-        self._reported_keys.add(key)
+        if key not in self._reported_keys:
+            self._reported_keys.add(key)
+            logger.info(
+                "monokernel %s on gfx950 runs %s steps of batch size %d x %d tokens "
+                "in a captured graph",
+                SPEC.name,
+                key.forward_mode,
+                key.batch_size,
+                key.tokens_per_request,
+            )
+        self._kv_stores[key.batch_size] = kv_stores
+        captured = {size * key.tokens_per_request for size in self._kv_stores}
+        if self._all_captured or not set(self.runner.widths) <= captured:
+            return
+        self._all_captured = True
         logger.info(
-            "monokernel %s on gfx950 runs %s steps of batch size %d x %d tokens "
-            "in a captured graph",
-            SPEC.name,
-            key.forward_mode,
-            key.batch_size,
-            key.tokens_per_request,
+            "monokernel: every draft graph is captured; of %d layers, the norm kernel "
+            "stores K and V in (by batch size) %s",
+            len(self._layers),
+            dict(sorted(self._kv_stores.items())),
         )
 
     def forward(self, plan, *args, **kwargs):
@@ -1423,13 +1493,15 @@ class _Draft:
             res0 = _ensure_aligned_contiguous(input_embeds)
             hidden = self._layers[0].input_layernorm(res0)
             self.runner.begin_step()
+            kv_stores = 0
             for i, layer in enumerate(self._layers):
-                attn_out = _attn_pre_o_proj(
+                attn_out, stored = _attn_pre_o_proj(
                     layer.self_attn, positions, hidden, forward_batch
                 )
+                kv_stores += stored
                 hidden = self.runner.launch_layer(i, rows, attn_out, res0, stream)
             hidden = self.model.output_adapter(hidden)
-            self._report_capture(plan_key)
+            self._report_capture(plan_key, kv_stores)
         return LogitsProcessorOutput(
             next_token_logits=None,
             hidden_states=hidden,
@@ -1500,6 +1572,18 @@ def _build(model, hf_config, ctx) -> _Draft | _StockDraft:
         model.norm.weight.device,
         ctx.deadline_s,
     )
+    if MARKOV:
+        from sgl_amd_mono.kimi_k31 import draft_markov_host as markov
+
+        if markov.sglang_calls_it():
+            model.__dict__[markov.HOOK] = markov.walker_factory(
+                model,
+                rank=parallel.tp_rank,
+                group=parallel.tp_group.cpu_group,
+                deadline_s=ctx.deadline_s,
+            )
+        else:
+            logger.warning("monokernel: this SGLang's draft sampler takes no plugin walker")
     logger.info(
         "monokernel: kimi_k31 DSpark draft attached (widths=%s, 5x fused post_attn+mlp+norm)",
         list(agreed_widths),
