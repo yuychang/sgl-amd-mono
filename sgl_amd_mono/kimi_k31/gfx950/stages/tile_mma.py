@@ -249,7 +249,7 @@ def mma_tile(
     row ``row`` (absolute; the emit masks row >= m and columns >= n). With ``lin``
     (``tile.atomic_lin``) the tile is shuffled through the f32 LDS ``cl`` (aliasing
     xs / ws) into lane-contiguous adds instead. ``xcm``: x's load cache policy
-    (CM_DEV when another XCD's CTA wrote x in this launch). ``wrow``: W row -> the row it
+    (CM_DEV when another XCD's CTA wrote x in this launch, CM_SYS when a peer did). ``wrow``: W row -> the row it
     is stored at (W rows gathered from slices of one buffer). ``wfmt`` + ``w_scale``:
     read FP8 / FP8-shuffled W, widen into LDS, and apply the fp32 per-row scale to the
     accumulators before emit/shuffle. ``wn_lim`` / ``wn0``: row limit and base inside

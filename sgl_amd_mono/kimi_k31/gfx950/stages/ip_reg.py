@@ -7,7 +7,8 @@ same MFMAs in the same K order, so the same partial sums bit for bit. What diffe
 W   Kimi-K3's tiled copy (``wfmt.tile_bf16``): what a wave-wide 16 B a lane load reads is one MFMA's operand, 1 KB in one
     piece. A task's operands are read before its x is there, while the CTA would only wait: the first ``n_lds`` of
     them into LDS, the others into registers. Row-major rows would give each load 16 pieces of 64 B, half the bandwidth.
-x   up to ``ONE_SHOT`` rows: the whole tile into LDS at once when it lands (one load latency, no barrier a K step).
+x   the peers write it in this launch, so its loads are system-coherent (CM_SYS).
+    Up to ``ONE_SHOT`` rows: the whole tile into LDS at once when it lands (one load latency, no barrier a K step).
     More rows do not fit beside the operands: K steps of ``_ck`` through two LDS buffers, ``_xd`` steps in flight.
 """
 
@@ -17,7 +18,15 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common import buffer_ops as bo
-from sgl_amd_mono.common.ops import CM_NT, fresh, mfma_bf16, rsrc, uniform, wait_vmem
+from sgl_amd_mono.common.ops import (
+    CM_NT,
+    CM_SYS,
+    fresh,
+    mfma_bf16,
+    rsrc,
+    uniform,
+    wait_vmem,
+)
 from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import _shuffle
 
@@ -132,6 +141,7 @@ def mma_stream(tid, x, ldx, m, bm, bn, k0, kt, ops, xl, wl, cl, lin):
                     src,
                     vec_width=4,
                     dtype=T.i32,
+                    cache_modifier=CM_SYS,
                     soffset_bytes=i * per * ldx * 2 + j * ck * 2,
                 )
             )
@@ -188,7 +198,9 @@ def _x_direct(tid, xr, ldx, m0, bm, k0, kt, xl):
             e = fx.min(tid + THREADS * i, n - 1)
             at = ((m0 + e // row) * ldx + k0 + fx.min(e % row, unit - 1) * 8) * 2
             dst = xl + uniform(first) * 4
-            rocdl.raw_ptr_buffer_load_lds(xr, dst.llvm_ptr, 16, at, fx.Int32(0), 0, 0)
+            rocdl.raw_ptr_buffer_load_lds(
+                xr, dst.llvm_ptr, 16, at, fx.Int32(0), 0, CM_SYS
+            )
     wait_vmem()
 
 
@@ -213,6 +225,7 @@ def mma(tid, x, ldx, m, m0, bm, bn, k0, kt, ops, xl, wl, cl, lin, direct=False):
                     src,
                     vec_width=4,
                     dtype=T.i32,
+                    cache_modifier=CM_SYS,
                     soffset_bytes=t * 16 * ldx * 2 + i * 512,
                 )
             )
