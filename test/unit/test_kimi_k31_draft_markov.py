@@ -72,6 +72,7 @@ def test_another_setup_keeps_sglangs_steps(head, setup, rank):
 def test_a_walk_launches_once_and_advances_the_noise(monkeypatch):
     walk, ran = object.__new__(host.MarkovWalk), []
     monkeypatch.setattr(host.dm, "markov_launch", lambda key, **kw: ran.append((key, kw)))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     noise = SimpleNamespace(key=5, offset=torch.zeros(1, dtype=torch.int64))
     peer = SimpleNamespace(bytes=None, addresses=None)
     walk.__dict__.update(

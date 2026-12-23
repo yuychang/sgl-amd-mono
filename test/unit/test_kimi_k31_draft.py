@@ -709,14 +709,14 @@ def test_attention_prefix_stores_k_and_v_once(fused, save_kv_cache):
 
 def test_kv_stores_are_reported_once_every_size_is_captured(caplog):
     """The last configured size prints the line, with each size's own count: a fallback shows."""
+    from sglang.kernels.plugin_kernels.amd.spec import ShapeKey
+
     wrapped = object.__new__(draft._Draft)
     wrapped.runner = SimpleNamespace(widths=frozenset({7, 14, 28}))
     wrapped._layers = (None,) * 5
     wrapped._reported_keys, wrapped._kv_stores = set(), {}
     wrapped._all_captured = False
-    key = lambda size: SimpleNamespace(  # noqa: E731
-        batch_size=size, tokens_per_request=7, forward_mode="target_verify"
-    )
+    key = lambda size: ShapeKey("target_verify", size, 7)  # noqa: E731
     lines = lambda: [r.getMessage() for r in caplog.records if "every draft" in r.getMessage()]  # noqa: E731
     with caplog.at_level("INFO", logger=draft.logger.name):
         with patch("torch.cuda.is_current_stream_capturing", return_value=False):
@@ -1026,9 +1026,10 @@ def test_build_votes_and_draft_forward_routing():
             (model.input_adapter, torch.bfloat16, False),
             (model.output_adapter, torch.bfloat16, False),
         ] * 2
-        routed, summary = report.call_args_list
-        assert routed.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
-        assert summary.args[1:] == (draft.NUM_LAYERS, {1: draft.NUM_LAYERS})
+        # No line for every graph yet: the runner's 14 rows are not captured.
+        report.assert_called_once()
+        assert report.call_args.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
+        assert wrapped._kv_stores == {1: draft.NUM_LAYERS}
     assert out.next_token_logits is None
     assert torch.all(out.hidden_states == 5.0)
 
