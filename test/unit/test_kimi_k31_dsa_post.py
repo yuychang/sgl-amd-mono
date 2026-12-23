@@ -375,8 +375,8 @@ def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
     monkeypatch.setattr(
         wide,
         "_routed",
-        lambda moe, lat, logits, ids, weights, lat_p, sortv=None: routed_calls.append(
-            (lat.shape[0], sortv)
+        lambda moe, lat, logits, ids, weights, lat_p, sortv=None, experts=None: (
+            routed_calls.append((lat.shape[0], sortv, experts))
         ),
     )
     monkeypatch.setattr(
@@ -400,7 +400,7 @@ def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
     assert w._dsa_step(pk, h, None, b, None, b, bufs, b, ping=0) == 1
     assert w._dsa_step(pk, h[:12], None, 12, None, b, bufs, 12, ping=1) == 0
     assert len(dispatched) == 2
-    assert routed_calls == [(b, sortv), (12, None)]
+    assert routed_calls == [(b, sortv, None), (12, None, None)]
 
 
 def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> None:
