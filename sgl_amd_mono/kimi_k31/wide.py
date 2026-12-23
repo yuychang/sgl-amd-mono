@@ -1076,6 +1076,15 @@ class Wide:
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.cols = slice(rank * SL, (rank + 1) * SL)
+        self.index16 = None
+        if (
+            L == 8
+            and 16 in self.widths
+            and os.environ.get("SGLANG_AMD_MONO_K31_INDEX16", "0") == "1"
+        ):
+            from sgl_amd_mono.kimi_k31.gfx950.dsa16 import host
+
+            self.index16 = host.build(self)
         self.kda_ready = False
         _say(
             f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {len(dsa_idx)} dsa_post layers"
@@ -1890,11 +1899,16 @@ class Wide:
                 "k": pbuf["idx_k"][:rows],
                 "w": pbuf["idx_w"][:rows],
             }
+            pair = self.index16 is not None and rows == 16
+            if pair:
+                attn.indexer.__dict__["_mono_topk"] = self.index16.topk
             try:
                 core = _pre_o_proj(layer, h_in, positions, fb, zero_allocator)
             finally:
                 attn.__dict__.pop("_mono_pre", None)
                 attn.indexer.__dict__.pop("_mono_pre", None)
+                if pair:
+                    attn.indexer.__dict__.pop("_mono_topk", None)
         else:
             core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
         assert core.shape == (rows, KO), (core.shape, rows, KO)
