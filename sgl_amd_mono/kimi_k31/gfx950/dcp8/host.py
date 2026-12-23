@@ -393,9 +393,16 @@ class DsaLaunches:
         return out
 
 
-def build(names, group, rank: int, device: torch.device, max_rows: int) -> DsaLaunches:
-    """The launches named ("front", "topk", "tail"), warmed up; the front brings the top-k. Collective over the DCP
-    group, outside any graph capture."""
+def build(
+    names,
+    group,
+    rank: int,
+    device: torch.device,
+    max_rows: int,
+    attention: Optional[Callable] = None,
+) -> DsaLaunches:
+    """The launches named ("front", "topk", "tail"), warmed up, beside an ``attention`` built elsewhere; the front
+    brings the top-k. Collective over the DCP group, outside any graph capture."""
     steps = {}
     if "topk" in names or "front" in names:
         steps["topk"] = TopK(group, rank, device)
@@ -410,4 +417,4 @@ def build(names, group, rank: int, device: torch.device, max_rows: int) -> DsaLa
     )
     if "front" in names:
         steps["front"] = Front(steps["topk"])
-    return DsaLaunches(**steps)
+    return DsaLaunches(attention=attention, **steps)

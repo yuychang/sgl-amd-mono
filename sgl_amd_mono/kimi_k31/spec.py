@@ -29,7 +29,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 
-# SGLANG_AMD_MONO_K31_DCP8=front,topk,tail: at DCP8, these launches of gfx950/dcp8 in place of SGLang's. Off until served.
+# SGLANG_AMD_MONO_K31_DCP8=front,topk,attention,tail: at DCP8, these launches in place of SGLang's: gfx950/dcp8
+# and, for the attention, kimi_k3/gfx950/attention/sparse_partial.py. Off until served.
 DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
 
 SGLANG_READS = {
@@ -129,6 +130,7 @@ def _install_dcp8(model, runner, widths) -> None:
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial_host
     from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
 
     parallel = get_parallel()
@@ -137,7 +139,7 @@ def _install_dcp8(model, runner, widths) -> None:
         for layer in k3._backbone(model).layers
         if not k1_mod._is_kda_layer(layer)
     ]
-    unknown = set(DCP8) - {"front", "topk", "tail"}
+    unknown = set(DCP8) - {"front", "topk", "attention", "tail"}
     why = f"no launch {sorted(unknown)}" if unknown else None
     why = why or host.refusal(
         attentions,
@@ -146,9 +148,18 @@ def _install_dcp8(model, runner, widths) -> None:
     )
     if why is not None:
         raise RuntimeError(f"SGLANG_AMD_MONO_K31_DCP8: {why}")
+    attention = None
+    if "attention" in DCP8:
+        served = sparse_partial_host.served_widths(widths, wide.tokens())
+        attention = sparse_partial_host.SparsePartial(runner, served).attend
     group = parallel.dcp_group
     host.build(
-        DCP8, group.cpu_group, group.rank_in_group, runner.device, max(widths)
+        DCP8,
+        group.cpu_group,
+        group.rank_in_group,
+        runner.device,
+        max(widths),
+        attention=attention,
     ).install(attentions)
 
 
