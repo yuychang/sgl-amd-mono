@@ -394,8 +394,9 @@ def _say(msg):
 def _launch_sort(b):
     """The sort kind bucket b's launches also make (with the output zeroing), or None
     (``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT=1``, needs ``..._LAUNCH_TOPK=1``; m <= 64):
-    "aux16" (aiter's BM16 aux sort, handed over by ``aiter.presorted_moe.register_presorted_moe``) when aiter
-    has that API, else "sgl" (SGLang's BM32 small sort + mxfp8 quant, ``presort.injected``)."""
+    "aux16" (aiter's BM16 aux sort) where ``gfx950.experts`` reads it (OPT_EXPERTS) or aiter takes it
+    (``aiter.presorted_moe.register_presorted_moe``), else "sgl" (SGLang's BM32 small sort + mxfp8 quant,
+    ``presort.injected``)."""
     from sgl_amd_mono.kimi_k31 import presort
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 
@@ -405,6 +406,11 @@ def _launch_sort(b):
     ):
         return None
     kind = presort.sort_kind()
+    if _layer_opt() & OPT_EXPERTS:
+        from sgl_amd_mono.kimi_k31.gfx950 import experts as ex
+
+        if ex.MIN_ROWS <= b <= ex.MAX_ROWS:
+            kind = "aux16"
     # the routed experts read the sort only when a step fills its bucket (rows == b); every
     # bucket is a width its L serves (unit tested), so a full step reaches each one
     if kind is None or b > mf.sort_max_rows(kind):

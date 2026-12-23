@@ -28,6 +28,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
+from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
 
 # SGLANG_AMD_MONO_K31_DCP8=topk,tail: at DCP8, these launches of gfx950/dcp8 in place of SGLang's. Off until served.
 DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
@@ -180,4 +181,10 @@ SPEC = msgspec.structs.replace(
     model_disable_reasons=_model_disable_reasons,
     build=_build,
     config_disable_reasons=_config_disable_reasons,
+    # an SGLang without the field lays the experts out with aiter: the same bytes
+    **(
+        {"expert_layout": expert_layout}
+        if "expert_layout" in k3.SPEC.__struct_fields__
+        else {}
+    ),
 )
