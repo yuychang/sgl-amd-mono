@@ -28,14 +28,13 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
+from sgl_amd_mono.kimi_k31.gfx950 import rmsnorm
+from sgl_amd_mono.kimi_k31.own import OWN
 from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
 
 # SGLANG_AMD_MONO_K31_DCP8=scores,topk,tail: at DCP8, these launches in place of SGLang's own and AITER's. Off until
 # served.
 DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
-# SGLANG_AMD_MONO_K31_OWN_GATHER=1: SGLang's all-gather of a KDA run's exit stream over this package's peer memory
-# instead of aiter's; the same kernel. Off until served.
-OWN_GATHER = os.environ.get("SGLANG_AMD_MONO_K31_OWN_GATHER", "0") == "1"
 
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
@@ -143,8 +142,10 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 def _build(model, hf_config, ctx):
     built = k3._build(model, hf_config, ctx, use_wide=True)
-    if OWN_GATHER:
+    if "gather" in OWN:
         _own_gather(model, built.runner.device)
+    if "norm" in OWN:
+        rmsnorm.install(model)
     if DCP8:
         context = k3._text_config(hf_config).context_len
         _install_dcp8(model, built.runner, ctx.widths, context)

@@ -59,8 +59,9 @@ from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.kimi_k31.gfx950 import draft_post_mlp as dpm
-from sgl_amd_mono.kimi_k31.gfx950 import draft_qkv
+from sgl_amd_mono.kimi_k31.gfx950 import draft_qkv, rmsnorm
 from sgl_amd_mono.kimi_k31.opt import OPT_POLL_FENCE
+from sgl_amd_mono.kimi_k31.own import OWN
 from sgl_amd_mono.kimi_k31.wide import _layer_opt
 
 logger = logging.getLogger(__name__)
@@ -1575,6 +1576,8 @@ def _build(model, hf_config, ctx) -> _Draft | _StockDraft:
         model.norm.weight.device,
         ctx.deadline_s,
     )
+    if "norm" in OWN:
+        rmsnorm.install(model)
     if MARKOV:
         from sgl_amd_mono.kimi_k31 import draft_markov_host as markov
 
@@ -1586,7 +1589,9 @@ def _build(model, hf_config, ctx) -> _Draft | _StockDraft:
                 deadline_s=ctx.deadline_s,
             )
         else:
-            logger.warning("monokernel: this SGLang's draft sampler takes no plugin walker")
+            logger.warning(
+                "monokernel: this SGLang's draft sampler takes no plugin walker"
+            )
     logger.info(
         "monokernel: kimi_k31 DSpark draft attached (widths=%s, 5x fused post_attn+mlp+norm)",
         list(agreed_widths),
