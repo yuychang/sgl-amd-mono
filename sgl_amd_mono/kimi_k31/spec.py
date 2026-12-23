@@ -33,6 +33,9 @@ from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
 # SGLANG_AMD_MONO_K31_DCP8=scores,topk,tail: at DCP8, these launches in place of SGLang's own and AITER's. Off until
 # served.
 DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
+# SGLANG_AMD_MONO_K31_OWN_GATHER=1: SGLang's all-gather of a KDA run's exit stream over this package's peer memory
+# instead of aiter's; the same kernel. Off until served.
+OWN_GATHER = os.environ.get("SGLANG_AMD_MONO_K31_OWN_GATHER", "0") == "1"
 
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
@@ -46,6 +49,21 @@ SGLANG_READS = {
     "srt/distributed/parallel_state.py": ('"dcp_group"', "cpu_group", "rank_in_group"),
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "dcp_comm_backend",
+    ),
+    "srt/models/kimi_k3_amd/moe.py": (
+        "use_ll_comm(model)",
+        "use_ll_comm(comm)",
+        "use_ll_comm",
+    ),
+    "kernels/ops/communication/k3_ll_comm_hip.py": (
+        "LLComm",
+        "MAX_ROWS",
+        "SCRATCH_BYTES",
+        "WORLD_SIZE",
+        "scratch",
+        "rank",
+        "epochs",
+        "owner",
     ),
     "srt/mem_cache/allocation_sizing.py": (
         "get_req_to_token_row_width",
@@ -125,10 +143,42 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 def _build(model, hf_config, ctx):
     built = k3._build(model, hf_config, ctx, use_wide=True)
+    if OWN_GATHER:
+        _own_gather(model, built.runner.device)
     if DCP8:
         context = k3._text_config(hf_config).context_len
         _install_dcp8(model, built.runner, ctx.widths, context)
     return built
+
+
+def _own_gather(model, device) -> None:
+    """Collective over the TP group. SGLang's read keeps the memory with the communicator it is given."""
+    from sglang.srt.models.kimi_k3_amd.moe import use_ll_comm
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    comm = gather_comm(parallel.tp_group.cpu_group, parallel.tp_rank, device)
+    use_ll_comm(k3._backbone(model), comm)
+
+
+def gather_comm(cpu_group, rank: int, device):
+    import torch
+    from sglang.kernels.ops.communication.k3_ll_comm_hip import (
+        MAX_ROWS,
+        SCRATCH_BYTES,
+        WORLD_SIZE,
+        LLComm,
+    )
+
+    from sgl_amd_mono.common.peer import PeerBuffer
+
+    memory = PeerBuffer(SCRATCH_BYTES, cpu_group, rank, WORLD_SIZE, device)
+    return LLComm(
+        scratch=memory.addresses.cpu(),
+        rank=rank,
+        epochs=torch.zeros(MAX_ROWS, dtype=torch.int32, device=device),
+        owner=memory,
+    )
 
 
 def _install_dcp8(model, runner, widths, context: int) -> None:
