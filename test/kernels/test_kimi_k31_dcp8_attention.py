@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The DCP8 attention with a row's heads apart on one gfx950 GPU: the bytes of SGLang's two launches, eagerly and in a
+"""The DCP8 attentions with a row's heads apart on one gfx950 GPU: the bytes of SGLang's two launches, eagerly and in a
 replayed graph.
 
 The outputs are full of a pattern ahead of every launch, so a store it leaves out shows."""
@@ -12,10 +12,10 @@ POOL, TOPK, SCALE = 1 << 17, 2048, 192**-0.5
 # 6, 3 and 2 blocks a row, the last row count of each, and the most rows there are; SGLang splits a row's keys
 # under 32 rows, which sums in another order
 ROWS = (32, 42, 43, 48, 85, 86, 108, 128)
-# no key, one, and both sides of every tile and of the kernel's paths
+# no key, one, and both sides of every tile and of the kernels' paths: ``roles.hip`` has another past 768 keys
 EDGES = (
     *(0, 1, 31, 32, 33, 63, 64, 65, 96, 97, 128, 129, 160, 161, 192),
-    *(255, 256, 257, 288, 289, 320, 321, 1023, 2048),
+    *(255, 256, 257, 288, 289, 320, 321, 767, 768, 769, 1023, 2048),
 )
 PATTERN = 0xA5
 
@@ -54,17 +54,18 @@ def _query(rows: int, gen, wide: bool) -> torch.Tensor:
     return (torch.randn(shape, device="cuda", generator=gen) * sharp).to(BF).transpose(0, 1)
 
 
+@pytest.mark.parametrize("launch_of", ("HeadsApart", "Roles"))
 @pytest.mark.parametrize("rows", ROWS)
-def test_the_bytes_of_sglangs_two_launches(rows):
+def test_the_bytes_of_sglangs_two_launches(rows, launch_of):
     from sglang.kernels.ops.attention.dsa.sparse_mla_decode_gfx950 import (
         sparse_mla_decode_gfx950,
     )
 
-    from sgl_amd_mono.kimi_k31.gfx950.dcp8_attention.host import HeadsApart
+    from sgl_amd_mono.kimi_k31.gfx950.dcp8_attention import host
 
     gen = torch.Generator("cuda").manual_seed(rows)
     kv = _kv(gen).view(torch.float8_e4m3fn)[:, None]
-    apart = HeadsApart((rows,), torch.device("cuda"))
+    apart = getattr(host, launch_of)((rows,), torch.device("cuda"))
     q_nope = _query(rows, gen, False).clone()  # keeps the strides
     q_rope = torch.zeros(rows, 96, 192, dtype=BF, device="cuda")
     slots = torch.zeros(rows, TOPK, dtype=torch.int32, device="cuda")
