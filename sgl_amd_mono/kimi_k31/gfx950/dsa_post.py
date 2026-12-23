@@ -16,7 +16,7 @@ from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.ops import CM_DEV, KernArgs, load_ptr64
+from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, KernArgs, load_ptr64
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -427,6 +427,7 @@ def dsa_post(
             DEPTH,
             atomic_lin(fbuf, nf, n0, m, nlim, False),
             env["cl"],
+            CM_SYS,
             wrow=wrow_f,
             wpre=wpre,
             pad_skip=ps_f,
@@ -708,6 +709,7 @@ def dsa_post(
                         DEPTH,
                         atomic_lin(fbuf, nf, n0, m, nf, False),
                         cl,
+                        CM_SYS,
                         wrow=wrow_f,
                         wpre=wpre,
                         pad_skip=ps_f,
