@@ -226,12 +226,18 @@ def _in_proj_ahead(c1, bid, rg0, holds, ahead):
 @flyc.jit
 def k2_half(c, f, w_sd2):
     """K2 from o_proj to the up stage, whose FINAL partials the caller reduces or leaves."""
+    if c["bid"] >= O0:
+        stage_oproj(c, c["bid"])
+    stamp(c["tl_on"], c["tls"], c["tid"], 1)
+    k2_rest(c, f, w_sd2, f.seam)
+
+
+@flyc.jit
+def k2_rest(c, f, w_sd2, seam):
+    """``k2_half`` behind o_proj, with ``seam`` (its ``ctas`` and ``mlp``) in front of the MoE."""
     tid, bid, s = c["tid"], c["bid"], f.s
     on, tls, route, table_first = c["tl_on"], c["tls"], f.route, f.table_first
-    ctas, mlp = f.seam.ctas, f.seam.mlp  # read before the traced branches
-    if bid >= O0:
-        stage_oproj(c, bid)
-    stamp(on, tls, tid, 1)
+    ctas, mlp = seam.ctas, seam.mlp  # read before the traced branches
     eb = bid - k2.E0
     lb = eb - k2b.R_TASKS
     if (bid >= k2.E0) & (eb < k2b.R_TASKS):
