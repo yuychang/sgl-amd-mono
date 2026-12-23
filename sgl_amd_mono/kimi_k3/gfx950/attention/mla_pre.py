@@ -46,8 +46,9 @@ order differs.
 for byte: the indexer's queries to MXFP4 with their weights, the index keys normed and
 stored in their FP4 pages, the latent KV rows stored in FP8. A query scale covers 32
 columns, two neighbouring wq_b groups, so one CTA takes both and packs them with no
-hand-off. The keys and the KV rows need whole rows: two CTAs that are done early wait for
-them, off the path that ends the launch. idx_q and idx_w are not written then.
+hand-off. The keys and the KV rows need whole rows, which two CTAs wait for. The KV rows'
+one is the last of the launch to end (measured: 1.2 us later than without ``pack``), so
+that store is on the critical path; the keys' is not. idx_q and idx_w are not written then.
 """
 
 from dataclasses import dataclass
