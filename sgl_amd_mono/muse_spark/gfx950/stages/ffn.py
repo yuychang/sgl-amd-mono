@@ -54,13 +54,13 @@ co-resident)::
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.mx import FP4, mfma_scaled
 from sgl_amd_mono.common.ops import (
     CM_DEV,
@@ -435,7 +435,7 @@ def lane_prefix(v, lane):
     the same sum): DPP row shifts 1, 2, 4, 8 within each 16-lane row (an out-of-row
     source reads 0), then row_bcast15 (rows 1, 3 add their lower row's last lane) and
     row_bcast31 (rows 2, 3 add lane 31): six VALU steps, no LDS round trips."""
-    from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
+    from sgl_amd_mono.common.ops import update_dpp_i32
 
     incl = fx.Int32(v)
     for d in (1, 2, 4, 8):

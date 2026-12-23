@@ -12,10 +12,10 @@ inside a chunk is a permutation both operands share, so the dot is unchanged.
 """
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import THREADS, WAVES
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
     CM_NT,

@@ -4,10 +4,10 @@ guarded wait of a one-GPU launch."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import ballot, rsrc
 from sgl_amd_mono.common.sync import CHECK_POLLS, _spin

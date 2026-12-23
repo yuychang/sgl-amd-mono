@@ -23,13 +23,14 @@ stream with `CM_NT`.
 from __future__ import annotations
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import math as fmath
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
+
+from sgl_amd_mono.common import buffer_ops as bo
+from sgl_amd_mono.common.ops import update_dpp_i32
 
 CM_DEV = 16
 CM_SYS = 17

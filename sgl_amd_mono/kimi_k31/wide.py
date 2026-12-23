@@ -394,8 +394,9 @@ def _say(msg):
 def _launch_sort(b):
     """The sort kind bucket b's launches also make (with the output zeroing), or None
     (``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT=1``, needs ``..._LAUNCH_TOPK=1``; m <= 64):
-    "aux16" (aiter's BM16 aux sort, handed over by ``aiter.presorted_moe.register_presorted_moe``) when aiter
-    has that API, else "sgl" (SGLang's BM32 small sort + mxfp8 quant, ``presort.injected``)."""
+    "aux16" (aiter's BM16 aux sort) where ``gfx950.experts`` reads it (OPT_EXPERTS) or aiter takes it
+    (``aiter.presorted_moe.register_presorted_moe``), else "sgl" (SGLang's BM32 small sort + mxfp8 quant,
+    ``presort.injected``)."""
     from sgl_amd_mono.kimi_k31 import presort
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 
@@ -405,6 +406,11 @@ def _launch_sort(b):
     ):
         return None
     kind = presort.sort_kind()
+    if _layer_opt() & OPT_EXPERTS:
+        from sgl_amd_mono.kimi_k31.gfx950 import experts as ex
+
+        if ex.MIN_ROWS <= b <= ex.MAX_ROWS:
+            kind = "aux16"
     # the routed experts read the sort only when a step fills its bucket (rows == b); every
     # bucket is a width its L serves (unit tested), so a full step reaches each one
     if kind is None or b > mf.sort_max_rows(kind):
@@ -1555,8 +1561,7 @@ class Wide:
         import time
 
         L = self.L
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
+        from sgl_amd_mono.common.launch import _run_compiled
         from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
         from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
 
@@ -1889,8 +1894,9 @@ class Wide:
     ):
         """One fusable DSA layer: attention up to ``forward_pre_o_proj``,
         ``dsa_post`` launch, then SGLang's routed experts onto ``lat_p[cur]``."""
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.srt.layers.layer_boundary.residual.batch import written_residual
+
+        from sgl_amd_mono.common.launch import _run_compiled
 
         layer = pk.layer
         h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
@@ -1960,7 +1966,6 @@ class Wide:
         return cur
 
     def backbone(self, built, input_ids, fb, input_embeds):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.srt.distributed import tensor_model_parallel_all_gather
         from sglang.srt.layers.layer_boundary.residual.batch import (
             final_norm,
@@ -1970,6 +1975,8 @@ class Wide:
         )
         from sglang.srt.models.kimi_k3 import AuxHiddenStateList, _cdiv
         from sglang.srt.utils.common import BumpAllocator
+
+        from sgl_amd_mono.common.launch import _run_compiled
 
         m = self.bb
         hidden = m.embed_tokens(input_ids) if input_embeds is None else input_embeds

@@ -17,10 +17,10 @@ task's x traffic is m / (16 nb) times its weight traffic: wide m wants wide nb.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int64, T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT, bf16_pair, mfma_bf16, rsrc
 from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources, key_tuple
 

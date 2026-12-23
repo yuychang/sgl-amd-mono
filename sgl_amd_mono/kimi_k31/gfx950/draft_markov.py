@@ -25,13 +25,14 @@ those of the next block, needed.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import gpu
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.launch import _run_compiled
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,

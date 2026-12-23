@@ -12,10 +12,10 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common.launch import _run_compiled
 from sgl_amd_mono.common.plan import kernel_sources
 from sgl_amd_mono.kimi_k31.gfx950.stages import experts as ex
 
@@ -210,7 +210,8 @@ def build(group, ahead, sources=SOURCES):
 
 
 TOPK = 16
-MIN_ROWS, MAX_ROWS = 16, 288
+# two requests of 6 tokens; one request's steps run on kimi_k3's narrow launches
+MIN_ROWS, MAX_ROWS = 12, 288
 
 
 class Buffers(msgspec.Struct, frozen=True):

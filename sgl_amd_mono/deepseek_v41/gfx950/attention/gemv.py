@@ -5,10 +5,10 @@ GEMV of the same weight on bf16 rows (the weight widened to bf16 in registers)."
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import lds_row
 

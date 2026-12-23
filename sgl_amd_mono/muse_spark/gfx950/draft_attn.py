@@ -15,12 +15,11 @@ lazy rescale, the transposed V reads, the two-level merge) is K-attn's.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import rocdl as rocdl_raw
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     ballot,
@@ -30,6 +29,7 @@ from sgl_amd_mono.common.ops import (
     mfma_bf16,
     permlane_swap,
     rsrc,
+    update_dpp_i32,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, pair_layout
 from sgl_amd_mono.muse_spark.gfx950.config import LOG2E, MAX_TOKENS

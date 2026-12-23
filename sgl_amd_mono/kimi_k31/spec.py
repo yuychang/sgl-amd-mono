@@ -28,9 +28,12 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
+from sgl_amd_mono.kimi_k31.gfx950 import gemm, rmsnorm
+from sgl_amd_mono.kimi_k31.own import OWN
+from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
 
-# SGLANG_AMD_MONO_K31_DCP8=front,topk,attention,tail: at DCP8, these launches in place of SGLang's: gfx950/dcp8
-# and, for the attention, kimi_k3/gfx950/attention/sparse_partial.py. Off until served.
+# SGLANG_AMD_MONO_K31_DCP8=front,scores,topk,attention,tail: at DCP8, these launches in place of SGLang's own and
+# AITER's: gfx950/dcp8 and, for the attention, kimi_k3/gfx950/attention/sparse_partial.py. Off until served.
 DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
 # SGLANG_AMD_MONO_K31_PREFILL_ROWS=N: o_proj of prefill batches past 4,096 tokens on row shards (gfx950/rows) in up to
 # N layers, each for 176 MB more a GPU. 0, off, until served.
@@ -52,6 +55,26 @@ SGLANG_READS = {
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "dcp_comm_backend",
     ),
+    "srt/models/kimi_k3_amd/moe.py": (
+        "use_ll_comm(model)",
+        "use_ll_comm(comm)",
+        "use_ll_comm",
+    ),
+    "kernels/ops/communication/k3_ll_comm_hip.py": (
+        "LLComm",
+        "MAX_ROWS",
+        "SCRATCH_BYTES",
+        "WORLD_SIZE",
+        "scratch",
+        "rank",
+        "epochs",
+        "owner",
+    ),
+    "srt/mem_cache/allocation_sizing.py": (
+        "get_req_to_token_row_width",
+        "get_req_to_token_row_width(context_len)",
+    ),
+    "srt/configs/model_config.py": ("hf_text_config", "context_len"),
 }
 
 
@@ -129,18 +152,57 @@ def _build(model, hf_config, ctx):
         _install_prefill_dsa_rows(model, built.runner.device)
     if PREFILL_ROWS:
         _install_prefill_rows(model, built.runner.device, ctx.deadline_s)
+    if "gather" in OWN:
+        _own_gather(model, built.runner.device)
+    if "norm" in OWN:
+        rmsnorm.install(model)
+    if "gemm" in OWN:
+        gemm.install(gemm.TARGET_SHAPES, ctx.widths, built.runner.device)
     if DCP8:
-        _install_dcp8(model, built.runner, ctx.widths)
+        context = k3._text_config(hf_config).context_len
+        _install_dcp8(model, built.runner, ctx.widths, context)
     return built
 
 
-def _install_dcp8(model, runner, widths) -> None:
+def _own_gather(model, device) -> None:
+    """Collective over the TP group. SGLang's read keeps the memory with the communicator it is given."""
+    from sglang.srt.models.kimi_k3_amd.moe import use_ll_comm
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    comm = gather_comm(parallel.tp_group.cpu_group, parallel.tp_rank, device)
+    use_ll_comm(k3._backbone(model), comm)
+
+
+def gather_comm(cpu_group, rank: int, device):
+    import torch
+    from sglang.kernels.ops.communication.k3_ll_comm_hip import (
+        MAX_ROWS,
+        SCRATCH_BYTES,
+        WORLD_SIZE,
+        LLComm,
+    )
+
+    from sgl_amd_mono.common.peer import PeerBuffer
+
+    memory = PeerBuffer(SCRATCH_BYTES, cpu_group, rank, WORLD_SIZE, device)
+    return LLComm(
+        scratch=memory.addresses.cpu(),
+        rank=rank,
+        epochs=torch.zeros(MAX_ROWS, dtype=torch.int32, device=device),
+        owner=memory,
+    )
+
+
+def _install_dcp8(model, runner, widths, context: int) -> None:
     """The DCP8 launches on every DSA layer, whichever backbone runs the step. They were asked for by name, so a
     setup they do not serve fails the start."""
+    from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
     from sgl_amd_mono.kimi_k3.gfx950.attention import sparse_partial_host
+    from sgl_amd_mono.kimi_k31.gfx950 import dcp8, dsa_scores
     from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
     from sgl_amd_mono.kimi_k31.gfx950.dcp8_attention import host as dcp8_attention_host
 
@@ -150,9 +212,10 @@ def _install_dcp8(model, runner, widths) -> None:
         for layer in k3._backbone(model).layers
         if not k1_mod._is_kda_layer(layer)
     ]
-    unknown = set(DCP8) - {"front", "topk", "attention", "tail"}
+    unknown = set(DCP8) - {"front", "scores", "topk", "attention", "tail"}
     why = f"no launch {sorted(unknown)}" if unknown else None
     why = why or host.refusal(
+        DCP8,
         attentions,
         dcp_size=parallel.attn_dcp_size,
         dcp_comm_backend=parallel.dcp_comm_backend,
@@ -167,6 +230,8 @@ def _install_dcp8(model, runner, widths) -> None:
             launch = dcp8_attention_host.HeadsApart(apart, runner.device)
             attention = dcp8_attention_host.first_of(launch.attend, attention)
     group = parallel.dcp_group
+    # a captured graph's block table covers the whole request row, a column a page of every rank
+    span = dsa_scores.PAGE * dcp8.WORLD
     host.build(
         DCP8,
         group.cpu_group,
@@ -174,6 +239,8 @@ def _install_dcp8(model, runner, widths) -> None:
         runner.device,
         max(widths),
         attention=attention,
+        tokens=wide.tokens(),
+        columns=-(-get_req_to_token_row_width(context) // span),
     ).install(attentions)
 
 
@@ -236,4 +303,10 @@ SPEC = msgspec.structs.replace(
     model_disable_reasons=_model_disable_reasons,
     build=_build,
     config_disable_reasons=_config_disable_reasons,
+    # an SGLang without the field lays the experts out with aiter: the same bytes
+    **(
+        {"expert_layout": expert_layout}
+        if "expert_layout" in k3.SPEC.__struct_fields__
+        else {}
+    ),
 )

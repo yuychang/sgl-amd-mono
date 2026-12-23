@@ -7,10 +7,10 @@ own values; an MXFP4 copy has about 4.6x the output error and costs DSpark accep
 
 import flydsl.expr as fx
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc
 
 STEP = 128  # K a 16-row group covers in one step, as in a16w4

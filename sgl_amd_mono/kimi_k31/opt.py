@@ -88,7 +88,7 @@ OPT_FRONT_FIT = 1 << 32
 OPT_INP_FIT = 1 << 33
 
 # the routed experts of a wide step in one launch of this package (gfx950/experts.py) on the sort the wide launch made,
-# not through SGLang and aiter's fused_moe: 16 .. 288 rows, wide.py only
+# not through SGLang and aiter's fused_moe: 12 .. 288 rows, wide.py only
 OPT_EXPERTS = 1 << 34
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT

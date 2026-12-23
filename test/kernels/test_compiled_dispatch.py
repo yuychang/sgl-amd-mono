@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The dispatch the runners rely on (``common.precompile.compile_only`` and AITER's
-``_run_compiled``): compile_only never runs the kernel, the first real call runs it once,
-and later calls, in a graph too, skip FlyDSL's JIT dispatch."""
+"""The dispatch the runners rely on (``common.precompile.compile_only`` and
+``common.launch._run_compiled``): compile_only never runs the kernel, the first real call
+runs it once, and later calls, in a graph too, skip FlyDSL's JIT dispatch."""
 
 import pytest
 import torch
@@ -11,11 +11,11 @@ import torch
 def test_first_call_runs_once_then_reuses_its_compiled_callable(monkeypatch):
     flyc = pytest.importorskip("flydsl.compiler")
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
     from flydsl._mlir import ir
     from flydsl._mlir.dialects import llvm
     from flydsl.expr.typing import T
 
+    from sgl_amd_mono.common.launch import _run_compiled
     from sgl_amd_mono.common.precompile import compile_only
 
     @flyc.kernel

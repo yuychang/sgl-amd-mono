@@ -48,8 +48,6 @@ order, so all ranks produce bit-identical hidden states (and routing).
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu
@@ -57,6 +55,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.epoch import spin_until
 from sgl_amd_mono.common.mx import FP4, e8m0_even, e8m0_roundup, fp4x2, scale_index
@@ -89,6 +88,7 @@ from sgl_amd_mono.common.ops import rsrc as _rsrc
 from sgl_amd_mono.common.ops import uniform as _uniform
 from sgl_amd_mono.common.ops import uniform_f32 as _uniform_f32
 from sgl_amd_mono.common.ops import (
+    update_dpp_i32,
     wave_max,
     wave_umax,
     write_lane_i32,

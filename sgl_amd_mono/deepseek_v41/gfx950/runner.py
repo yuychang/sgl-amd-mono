@@ -10,9 +10,9 @@ from pathlib import Path
 
 import msgspec
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.launch import _run_compiled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 

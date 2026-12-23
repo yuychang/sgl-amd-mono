@@ -29,14 +29,15 @@ rank's staircase, sent after that rank's heads were done with the round before.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.launch import _run_compiled
 from sgl_amd_mono.common.mx import FP4, mfma_scaled
 from sgl_amd_mono.common.ops import (
     CM_DEV,

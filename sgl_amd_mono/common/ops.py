@@ -15,14 +15,13 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.arch import GFX1250, WAVE
 from sgl_amd_mono.common.plan import THREADS, WAVES
 
@@ -179,6 +178,20 @@ def div_rn(x, d, r):
     """Return ``x / d`` rounded to nearest, bit-identical to IEEE division, given ``r = 1.0 / d``."""
     q = x * r
     return fmath.fma(fmath.fma(-q, d, x), r, q)
+
+
+def update_dpp_i32(old, src, ctrl, row_mask=0xF, bank_mask=0xF, bound_ctrl=False):
+    """``src`` read through a DPP control (``llvm.amdgcn.update.dpp.i32``: 280 / 264 row xor 8, 276 / 260 row xor 4,
+    78 xor 2, 177 xor 1 within a 16-lane row); lanes the masks leave out keep ``old``."""
+    return fx.rocdl.update_dpp(
+        fx.Int32.ir_type,
+        fx.Int32(old).ir_value(),
+        fx.Int32(src).ir_value(),
+        ctrl,
+        row_mask,
+        bank_mask,
+        bound_ctrl,
+    )
 
 
 def xshfl(v, off):

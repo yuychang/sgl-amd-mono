@@ -32,10 +32,10 @@ K-part order, rank order) and rounded where the gfx950 kernels round.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.epoch import kernel_symbol

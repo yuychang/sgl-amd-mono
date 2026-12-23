@@ -6,10 +6,10 @@
 """FP8 / MX arithmetic shared by the mono kernels."""
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT
 
 FP8_MAX = 448.0

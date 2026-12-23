@@ -17,12 +17,12 @@ A source `src` is (a, cache modifier, b or None): z = a + b, fp32 of the
 bf16 words, as `fused_add_rms_norm` reads the unrounded sum."""
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.sync import publish
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as L
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import (

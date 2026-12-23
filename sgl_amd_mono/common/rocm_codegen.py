@@ -27,6 +27,9 @@ _OPT = int(os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM_OPT", "3"))
 _SCOPE_ALL = os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM_SCOPE", "mono") == "all"
 _REPO = str(Path(__file__).resolve().parents[2]) + os.sep
 _SELF = str(Path(__file__).resolve())
+# a kernel first compiled by its own call (``_run_compiled``) has always had the bundled codegen, whatever this module is
+# asked for: that function used to be aiter's
+_LAUNCH = str(Path(__file__).resolve().with_name("launch.py"))
 _FLYDSL = str(Path(__import__("flydsl").__file__).resolve().parent) + os.sep
 _installed = None
 
@@ -42,7 +45,7 @@ def _from_repo():
     while f is not None:
         fn = f.f_code.co_filename
         if fn != _SELF and not fn.startswith(_FLYDSL):
-            return fn.startswith(_REPO)
+            return fn.startswith(_REPO) and fn != _LAUNCH
         f = f.f_back
     return False
 

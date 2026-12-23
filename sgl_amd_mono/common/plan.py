@@ -97,18 +97,17 @@ def padded(n: int, align: int) -> int:
 # ---------------------------------------------------------------- build keys
 _SCALARS = (int, float, bool, str, enum.Enum, type(None))
 # FlyDSL keys a kernel only on its own directory's helpers, so its imports are hashed in
-_TRACED = ("sgl_amd_mono", "aiter.ops.flydsl.kernels")
+_TRACED = "sgl_amd_mono"
 _DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _module_file(name: str):
-    """The source file of module ``name`` in a traced package, found on disk without
-    importing anything; None for an attribute, or for a package not imported."""
-    root = next((p for p in _TRACED if name == p or name.startswith(f"{p}.")), None)
-    init = getattr(sys.modules.get(root or ""), "__file__", None)
-    if init is None:  # not traced, or no aiter (nothing compiles)
+    """The source file of this package's module ``name``, found on disk without
+    importing anything; None for an attribute, or for another package's module."""
+    root, *rest = name.split(".")
+    if root != _TRACED:
         return None
-    base = Path(init).parent.joinpath(*name.split(".")[root.count(".") + 1 :])
+    base = Path(sys.modules[root].__file__).parent.joinpath(*rest)
     files = (base / "__init__.py", base.with_suffix(".py"))
     return next((f for f in files if f.is_file()), None)
 
@@ -140,7 +139,7 @@ def _code(tree: ast.Module) -> str:
 @functools.cache
 def _module_code(name: str):
     """Module ``name``'s code and the module names it can import, or None when
-    ``name`` is not a module in a traced package."""
+    ``name`` is not a module of this package."""
     f = _module_file(name)
     if f is None:
         return None
@@ -153,7 +152,7 @@ def _module_code(name: str):
 def kernel_sources(module: str) -> str:
     """The digest of the code a kernel built in ``module`` traces.
 
-    ``module`` and every plugin and aiter FlyDSL module it imports, transitively,
+    ``module`` and every module of this package it imports, transitively,
     without comments or docstrings (FlyDSL hashes each jit and kernel function's own
     source itself). Take it at import, as ``SOURCES = kernel_sources(__name__)``: a
     digest read at build time would pair an edit made since import with the code

@@ -252,7 +252,7 @@ def _attention():
     )
 
 
-def test_one_object_serves_the_three_steps_of_a_layer():
+def test_one_object_serves_the_steps_of_a_layer():
     calls = []
     launches = host.DsaLaunches(tail=lambda **kw: calls.append(kw) or "heads")
     layers = [_attention(), _attention()]
@@ -262,6 +262,7 @@ def test_one_object_serves_the_three_steps_of_a_layer():
         m for a in layers for m in (a, a.indexer, a.attn_mqa_for_dcp_decode) if m
     ]
     assert all(vars(m)[host.HOOK] is launches for m in modules)
+    assert launches.scores(query=torch.zeros(8, 32, 64)) is None
     assert launches.topk(local_lens=torch.zeros(8)) is None
     assert launches.query(q=torch.zeros(8, 1536)) is None
     assert launches.absorbed() is None
@@ -311,9 +312,16 @@ def test_the_refusals(monkeypatch):
     good = dict(dcp_size=8, dcp_comm_backend="a2a")
     monkeypatch.setattr(host.inspect, "getsource", lambda m: f'x.get("{host.HOOK}")')
     monkeypatch.setattr("importlib.import_module", lambda name: name)
-    assert host.refusal([object()], **good) is None
-    assert "no DSA layer" in host.refusal([], **good)
-    assert "DCP size 4" in host.refusal([object()], **{**good, "dcp_size": 4})
-    assert "nccl" in host.refusal([object()], **{**good, "dcp_comm_backend": "nccl"})
+    assert host.refusal(["topk"], [object()], **good) is None
+    assert "no DSA layer" in host.refusal(["topk"], [], **good)
+    assert "DCP size 4" in host.refusal(["topk"], [object()], **{**good, "dcp_size": 4})
+    assert "nccl" in host.refusal(
+        ["topk"], [object()], **{**good, "dcp_comm_backend": "nccl"}
+    )
+    assert "scores the index itself" in host.refusal(["scores"], [object()], **good)
+    monkeypatch.setattr(
+        host.inspect, "getsource", lambda m: f'x.get("{host.HOOK}").scores('
+    )
+    assert host.refusal(["scores"], [object()], **good) is None
     monkeypatch.setattr(host.inspect, "getsource", lambda m: "")
-    assert "takes no plugin launches" in host.refusal([object()], **good)
+    assert "takes no plugin launches" in host.refusal(["topk"], [object()], **good)

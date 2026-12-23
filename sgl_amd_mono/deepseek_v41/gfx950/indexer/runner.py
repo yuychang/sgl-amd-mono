@@ -11,11 +11,12 @@ and maps its top 512 back to positions and slots (``candidate_table``)."""
 from __future__ import annotations
 
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     select_candidate_blocks_hip,
     topk_transform_paged_hip,
 )
+
+from sgl_amd_mono.common.launch import _run_compiled
 
 from . import index_plan as ip
 from .candidate_table import PLANE_ROWS, map_compact_selection, reindex_table

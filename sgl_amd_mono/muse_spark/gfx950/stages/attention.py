@@ -43,14 +43,13 @@ pairs, which K2 polls directly (``og``).
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import rocdl as rocdl_raw
 from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     ballot,
@@ -61,6 +60,7 @@ from sgl_amd_mono.common.ops import (
     permlane_swap,
     read_lane_i32,
     rsrc,
+    update_dpp_i32,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.common.sync import MASK_OOB, _spin_masked

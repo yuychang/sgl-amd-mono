@@ -8,12 +8,12 @@
 """The CSA lightning indexer of the DeepSeek-V4 MonoKernel: compressor, query, scores and top-k."""
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import (
     bf2_f32,
     bf16_pair,

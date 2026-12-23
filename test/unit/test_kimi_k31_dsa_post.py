@@ -332,9 +332,9 @@ _STREAM = object()
 
 
 def _dispatch_directly(monkeypatch) -> list:
-    """Stand AITER's compiled dispatch in for the fake launchers; return the launchers it ran.
+    """Stand the compiled dispatch in for the fake launchers; return the launchers it ran.
     Each launch must pass the current stream as its last positional argument."""
-    from aiter.ops.flydsl.kernels import tensor_shim
+    from sgl_amd_mono.common import launch
 
     dispatched = []
 
@@ -343,7 +343,7 @@ def _dispatch_directly(monkeypatch) -> list:
         dispatched.append(exe)
         exe(*args)
 
-    monkeypatch.setattr(tensor_shim, "_run_compiled", run)
+    monkeypatch.setattr(launch, "_run_compiled", run)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: _STREAM)
     return dispatched
 

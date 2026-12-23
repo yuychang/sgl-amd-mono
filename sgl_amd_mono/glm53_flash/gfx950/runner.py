@@ -185,9 +185,8 @@ class FlashRuntime:
     is the step epoch (``advance_step``)."""
 
     def __init__(self, key, rank: int, group, device: torch.device):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
         from sgl_amd_mono.common import guard
+        from sgl_amd_mono.common.launch import _run_compiled
         from sgl_amd_mono.common.peer import PeerBuffer
 
         from .kernel import build_flash_kernel

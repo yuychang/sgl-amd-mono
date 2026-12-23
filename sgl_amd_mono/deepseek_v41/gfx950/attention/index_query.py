@@ -11,12 +11,12 @@ is replicated: every rank computes every head."""
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import numpy as np
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf16_round,

@@ -11,10 +11,10 @@ launch of the timing script uses, so nothing is zeroed between replays.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
+from sgl_amd_mono.common.launch import _run_compiled
 from sgl_amd_mono.common.ops import load_ptr64, peer_bases
 from sgl_amd_mono.common.plan import THREADS
 from sgl_amd_mono.common.sync import Mailbox, preg
