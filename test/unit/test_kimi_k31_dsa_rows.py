@@ -2,6 +2,10 @@
 """A DSA layer's attention on row shards, on CPU: every rank's rows together are the attention of every row, whatever
 SGLang's kernels compute, and what it stores is what SGLang stores."""
 
+import ast
+import functools
+import inspect
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +18,148 @@ from sgl_amd_mono.kimi_k31.gfx950.rows import dsa, host
 BF = torch.bfloat16
 TOKENS, CONTEXT, TOPK = 27, 40, 5
 SMALL = dict(HEADS=4, Q_LATENT=6, KV_LATENT=8, NOPE=4, ROPE=2, VALUE=4, INDEX_KEY=4, KERNEL_HEADS=2)  # fmt: skip
+
+
+@functools.cache
+def attributes(cls) -> frozenset:
+    """What an object of ``cls`` has: the names in its classes' bodies and what their methods set on ``self``."""
+    names = set(dir(cls))
+    for base in cls.__mro__:  # an enum's dir() leaves its methods out
+        names |= set(vars(base)) | set(vars(base).get("__annotations__", ()))
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(base)))
+        except (OSError, TypeError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Store)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            ):
+                names.add(node.attr)
+    if cls.__name__ == "ParallelContext":  # it hands out the published settings
+        from sglang.srt.arg_groups.fields.parallel import Parallel
+
+        names |= attributes(Parallel)
+    return frozenset(names)
+
+
+def stand_in(cls, **values):
+    """An object of SGLang's own class with only ``values``, each of which the class must have."""
+    unknown = set(values) - attributes(cls)
+    assert not unknown, f"{cls.__name__} has no {sorted(unknown)}"
+    made = object.__new__(cls)
+    for name, value in values.items():
+        object.__setattr__(made, name, value)
+    return made
+
+
+def classes() -> SimpleNamespace:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa_backend import (
+        DeepseekSparseAttnBackend,
+        DSAMetadata,
+    )
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.mem_cache.kv.router import KVLayer, KVLayerRouter
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+    from sglang.srt.models.kimi_k3 import KimiK3DecoderLayer, KimiK3MLAAttention
+    from sglang.srt.runtime_context import ParallelContext
+
+    return SimpleNamespace(**locals())
+
+
+def unknown_attributes(source: str, loops=None, calls=None) -> tuple[list, int]:
+    """(what ``source`` reads from SGLang's objects that their classes do not have, how many reads were checked). It
+    follows names from the parameters below through plain assignments, attributes and calls. ``loops``, ``calls``: more
+    names and functions, for another file."""
+    c = classes()
+    by_name = dict(
+        batch=c.ForwardBatch,
+        indexer=c.Indexer,
+        attn=c.KimiK3MLAAttention,
+        layer=c.KimiK3DecoderLayer,
+        group=c.GroupCoordinator,
+        self=dsa.RowsAttention,
+    ) | (loops or {})
+    by_attribute = {
+        (dsa.RowsAttention, "attn"): c.KimiK3MLAAttention,
+        (dsa.RowsAttention, "group"): c.GroupCoordinator,
+        (c.KimiK3DecoderLayer, "self_attn"): c.KimiK3MLAAttention,
+        (c.KimiK3MLAAttention, "indexer"): c.Indexer,
+        (c.KimiK3MLAAttention, "attn_mqa"): c.RadixAttention,
+        (c.ForwardBatch, "forward_mode"): c.ForwardMode,
+        (c.DeepseekSparseAttnBackend, "forward_metadata"): c.DSAMetadata,
+        (c.DeepseekSparseAttnBackend, "kv_layers"): c.KVLayerRouter,
+        (c.HybridLinearAttnBackend, "kv_layers"): c.KVLayerRouter,
+        (c.DSAIndexerMetadata, "attn_metadata"): c.DSAMetadata,
+    }
+    by_call = {
+        "dsa_backend": c.DeepseekSparseAttnBackend,
+        "get_attn_backend": c.HybridLinearAttnBackend,
+        "get_indexer_metadata": c.DSAIndexerMetadata,
+        "read": c.KVLayer,
+        "get_parallel": c.ParallelContext,
+        "get_token_to_kv_pool": c.HybridLinearKVPool,
+    } | (calls or {})
+    wrong, checked = [], 0
+
+    def kind(node, names):
+        if isinstance(node, ast.Name):
+            return names.get(node.id)
+        if isinstance(node, ast.Attribute):
+            return by_attribute.get((kind(node.value, names), node.attr))
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+            of = kind(f.value, names) if isinstance(f, ast.Attribute) else None
+            if name == "layer" and of is c.KVLayerRouter:
+                return c.KVLayer
+            if name == "resolve" and of is c.HybridLinearAttnBackend:
+                return c.DeepseekSparseAttnBackend
+            return by_call.get(name)
+        return None
+
+    def assign(target, value, names):
+        if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple):
+            for t, v in zip(target.elts, value.elts):
+                assign(t, v, names)
+        elif isinstance(target, ast.Name) and kind(value, names):
+            names[target.id] = kind(value, names)
+
+    for function in ast.walk(ast.parse(source)):
+        if not isinstance(function, (ast.FunctionDef, ast.Lambda)):
+            continue
+        names = dict(by_name)
+        nodes = sorted(
+            (n for n in ast.walk(function) if hasattr(n, "lineno")),
+            key=lambda n: (n.lineno, n.col_offset),
+        )
+        for node in nodes:
+            if isinstance(node, ast.Assign):
+                assign(node.targets[0], node.value, names)
+        for node in nodes:
+            owner = isinstance(node, ast.Attribute) and kind(node.value, names)
+            if owner:
+                checked += 1
+                if node.attr not in attributes(owner):
+                    wrong.append(f"line {node.lineno}: {owner.__name__}.{node.attr}")
+    return sorted(set(wrong)), checked
+
+
+def test_every_attribute_it_reads_is_on_the_real_class():
+    wrong, checked = unknown_attributes(inspect.getsource(dsa))
+    assert not wrong and checked > 50, (wrong, checked)
+    # the fault of the first served run: the model's backend is the hybrid one
+    old = "def f(batch):\n    backend = get_attn_backend()\n    return backend.dsa_prefill_impl\n"
+    assert unknown_attributes(old)[0] == ["line 3: HybridLinearAttnBackend.dsa_prefill_impl"]  # fmt: skip
 
 
 def _attend(q_nope, q_rope, kv, indices, sm_scale, d_v, topk_length, max_topk_length):
@@ -40,8 +186,13 @@ class _World:
         self.wq, self.wk, self.wh = r(4, s.Q_LATENT), r(4, 8), r(1, 8)
         self.gate, self.o = r(16, 8), r(8, 16)
         self.old = r(CONTEXT - TOKENS, s.KV_LATENT + s.ROPE)
-        self.stored, self.metadata = {}, SimpleNamespace(max_seq_len_k=CONTEXT)
-        self.metadata.shard_q_bounds = None
+        self.stored = {}
+        self.metadata = stand_in(
+            classes().DSAMetadata,
+            max_seq_len_k=CONTEXT,
+            shard_q_bounds=None,
+            dcp_gathered_prefill=False,
+        )
 
     def front(self, x):
         q, k, kr = F.linear(x, self.latent).split([6, 8, 2], -1)
@@ -88,7 +239,7 @@ def world(monkeypatch):
     put(kimi_k3, "_k3_bf16_gemm", lambda x, w, out: out.copy_(F.linear(x, w)))
     put(mla_output_gate, "kimi_k3_mla_output_gate", lambda x, g: x * g.sigmoid())
     put(triton_sparse_mla, "triton_sparse_mla_fwd", _attend)
-    put(memory_pool, "KVWriteLoc", SimpleNamespace(for_layer=lambda b, layer: b.loc))
+    put(memory_pool, "KVWriteLoc", SimpleNamespace(for_layer=lambda b, layer: b.out_cache_loc))
     query = fp4_index_hip.Fp4IndexQuery
     put(dsa_indexer_hip, "fp4_prefill_q", lambda i, q, x: (query(q[:, None], q), F.linear(x, w.wh)[:, None]))  # fmt: skip
 
@@ -96,18 +247,31 @@ def world(monkeypatch):
         assert k_nope.shape == (TOKENS, 1, 8) and k_rope.shape == (TOKENS, 1, 2)
         w.stored["kv"] = (loc, torch.cat([k_nope, k_rope], -1)[:, 0].clone())
 
-    layers = SimpleNamespace(
+    c = classes()
+    w.layers = SimpleNamespace(
         layer=lambda i: SimpleNamespace(store_mla=store),
         read=lambda i: SimpleNamespace(key=lambda: "the cache"),
     )
-    w.backend = SimpleNamespace(
-        kv_layers=layers,
+    w.backend = stand_in(
+        c.DeepseekSparseAttnBackend,
+        token_to_kv_pool=SimpleNamespace(layer_router=w.layers),
         forward_metadata=w.metadata,
         dcp_gather_kv_cache=lambda c, b, m: torch.cat([w.old, w.stored["kv"][1]]),
-        get_indexer_metadata=lambda i, b: SimpleNamespace(attn_metadata=w.metadata),
+        get_indexer_metadata=lambda i, b: stand_in(
+            c.DSAIndexerMetadata, attn_metadata=w.metadata
+        ),
     )
-    put(forward_context, "get_attn_backend", lambda: w.backend)
+    # what the served model hands out: the DSA backend inside the one that also holds the linear attention's
+    hybrid = stand_in(c.HybridLinearAttnBackend, full_attn_backend=w.backend)
+    put(forward_context, "get_attn_backend", lambda: hybrid)
     return w
+
+
+def _batch(**values):
+    """An extend batch of SGLang's own class."""
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+
+    return stand_in(ForwardBatch, forward_mode=ForwardMode.EXTEND, **values)
 
 
 def _attention(w, rank):
@@ -154,7 +318,7 @@ def _attention(w, rank):
 @pytest.mark.parametrize("rank", (0, 3, 6))
 def test_a_ranks_rows_are_those_of_the_whole_layer(world, rank):
     attention, mine = _attention(world, rank)
-    out = attention.attend(world.x[mine], TOKENS, SimpleNamespace(loc="there"))
+    out = attention.attend(world.x[mine], TOKENS, _batch(out_cache_loc="there"))
     assert out.shape == (4, 8)  # 27 rows are eight shards of 4; rank 6's last holds 3
     valid = mine.stop - mine.start
     assert torch.allclose(out[:valid], world.every_row()[mine], atol=1e-5)
@@ -207,8 +371,9 @@ def test_sglangs_own_search_stays_within_the_ranks_rows(world, monkeypatch, budg
     put(si, "get_parallel", lambda: SimpleNamespace(attn_tp_group=tp))
     put(fp4_index_hip.Fp4IndexQuery, "device", SimpleNamespace(index=0))
     row = torch.arange(TOKENS)
-    world.metadata.topk_indices_offset = row
-    metadata = SimpleNamespace(
+    object.__setattr__(world.metadata, "topk_indices_offset", row)
+    metadata = stand_in(
+        classes().DSAIndexerMetadata,
         attn_metadata=world.metadata,
         dcp_size=1,
         force_unfused_topk=False,
@@ -222,16 +387,10 @@ def test_sglangs_own_search_stays_within_the_ranks_rows(world, monkeypatch, budg
     )
     world.backend.get_indexer_metadata = lambda i, b: metadata
     attention.attn.indexer._get_topk_ragged = own._get_topk_ragged
-    mode = SimpleNamespace(
-        is_extend_without_speculative=lambda: True,
-        is_context_parallel_extend=lambda: False,
-    )
-    batch = SimpleNamespace(
-        loc="there",
-        forward_mode=mode,
+    batch = _batch(
+        out_cache_loc="there",
         seq_lens_cpu=torch.tensor([CONTEXT]),
         extend_seq_lens_cpu=[TOKENS],
-        attn_cp_metadata=None,
     )
     out = attention.attend(world.x[mine], TOKENS, batch)
     assert torch.allclose(out, world.every_row()[mine], atol=1e-5)
@@ -241,7 +400,7 @@ def test_sglangs_own_search_stays_within_the_ranks_rows(world, monkeypatch, budg
 def test_rows_of_another_count_are_refused(world):
     attention, _ = _attention(world, 0)
     with pytest.raises(AssertionError):
-        attention.attend(world.x[:3], TOKENS, SimpleNamespace(loc="there"))
+        attention.attend(world.x[:3], TOKENS, _batch(out_cache_loc="there"))
 
 
 def test_the_gate_is_put_together_by_rows():

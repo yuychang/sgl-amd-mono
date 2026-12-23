@@ -111,16 +111,23 @@ def refusal(layers) -> Optional[str]:
     return None
 
 
+def dsa_backend(batch):
+    """SGLang's DSA attention backend for this batch. The model's own backend also holds the linear attention's, and
+    lacks what only this one has."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    return get_attn_backend().resolve(batch.forward_mode)
+
+
 def takes_batch(batch, indexer) -> bool:
     """Whether a batch of a taken size runs here: a prefill without speculative rows that searches its index and
     attends with SGLang's Triton kernel over the caches of every rank. The same on every rank."""
     from sglang.srt.layers.cp.utils import is_cp_active
-    from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 
     if not batch.forward_mode.is_extend_without_speculative():
         return False
-    backend = get_attn_backend()
+    backend = dsa_backend(batch)
     return (
         batch.seq_lens.numel() > 0
         and backend.dsa_prefill_impl == "triton"
@@ -188,7 +195,7 @@ class RowsAttention:
             out=q_nope.transpose(0, 1),
         )
         kv = self._cache(k_nope, k_rope, batch)
-        latent = self._sparse(q_nope, heads[..., NOPE:], kv, top)
+        latent = self._sparse(q_nope, heads[..., NOPE:], kv, top, batch)
         core = q.new_empty(valid, HEADS, VALUE)
         torch.bmm(latent.transpose(0, 1), attn.w_vc_qrep, out=core.transpose(0, 1))
         core = kimi_k3_mla_output_gate(core.flatten(1, 2), a16w16_linear(x, self.gate))
@@ -229,13 +236,12 @@ class RowsAttention:
         """This rank's rows' keys. SGLang's search takes every row and leaves alone those outside ``shard_q_bounds``."""
         from sglang.kernels.ops.attention.dsa.fp4_index_hip import Fp4IndexQuery
         from sglang.srt.layers.attention.dsa.dsa_indexer_hip import fp4_prefill_q
-        from sglang.srt.model_executor.forward_context import get_attn_backend
 
         indexer, layer_id = self.attn.indexer, self.attn.layer_id
         size, valid = host.shard(tokens, self.rank)
         first = self.rank * size
         q, weights = fp4_prefill_q(indexer, query, x)
-        metadata = get_attn_backend().get_indexer_metadata(layer_id, batch)
+        metadata = dsa_backend(batch).get_indexer_metadata(layer_id, batch)
         shared = metadata.attn_metadata
         bounds = [min(r * size, tokens) for r in range(rows.WORLD + 1)]
         # The batch's own object, not a copy: it carries the plans every layer reuses. It is frozen.
@@ -260,9 +266,8 @@ class RowsAttention:
     def _cache(self, k_nope, k_rope, batch) -> torch.Tensor:
         """Stores this rank's share of the new rows; returns the batch's KV rows of every rank."""
         from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-        from sglang.srt.model_executor.forward_context import get_attn_backend
 
-        backend, layer = get_attn_backend(), self.attn.attn_mqa
+        backend, layer = dsa_backend(batch), self.attn.attn_mqa
         backend.kv_layers.layer(layer.layer_id).store_mla(
             layer,
             KVWriteLoc.for_layer(batch, layer),
@@ -272,15 +277,14 @@ class RowsAttention:
         cache = backend.kv_layers.read(layer.layer_id).key()
         return backend.dcp_gather_kv_cache(cache, batch, backend.forward_metadata)
 
-    def _sparse(self, q_nope, q_rope, kv, top) -> torch.Tensor:
+    def _sparse(self, q_nope, q_rope, kv, top, batch) -> torch.Tensor:
         """[rows, 96, 512]: the sparse attention of all heads, 16 at a time."""
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
             triton_sparse_mla_fwd,
         )
-        from sglang.srt.model_executor.forward_context import get_attn_backend
 
         n, groups, layer = q_nope.shape[0], HEADS // KERNEL_HEADS, self.attn.attn_mqa
-        longest = get_attn_backend().forward_metadata.max_seq_len_k
+        longest = dsa_backend(batch).forward_metadata.max_seq_len_k
         out = triton_sparse_mla_fwd(
             q_nope=sixteen_heads(q_nope),
             q_rope=sixteen_heads(q_rope),
