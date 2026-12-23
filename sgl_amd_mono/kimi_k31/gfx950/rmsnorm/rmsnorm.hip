@@ -23,6 +23,8 @@ namespace {
 
 constexpr int kThreads = 256, kWave = 64, kWaves = kThreads / kWave;
 constexpr int kVec = 8;  // bf16 in 16 bytes
+// loaded and stored whole: a uint4 behind a condition becomes four 4-byte loads, each with a branch of its own
+using pack = uint32_t __attribute__((__vector_size__(16)));
 
 template <int kCtrl>
 __device__ __forceinline__ float dpp(float v) {
@@ -43,12 +45,13 @@ __device__ __forceinline__ float wave_sum(float v) {
   return (lane_value(v, 0) + lane_value(v, 16)) + (lane_value(v, 32) + lane_value(v, 48));
 }
 
-__device__ __forceinline__ void unpack(const uint4& v, float* f) {
-  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+// The eight values of v, or zeros.
+__device__ __forceinline__ void unpack(const pack& v, bool valid, float* f) {
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    f[2 * i] = __uint_as_float(w[i] << 16);
-    f[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+    const uint32_t w = valid ? v[i] : 0u;
+    f[2 * i] = __uint_as_float(w << 16);
+    f[2 * i + 1] = __uint_as_float(w & 0xffff0000u);
   }
 }
 
@@ -60,20 +63,26 @@ __device__ __forceinline__ uint32_t bits(float f) {
 // cols is a kernel argument also where it is known: the compiler would round 1 / cols, v_rcp_f32 does not.
 template <int kVectors>
 __global__ __launch_bounds__(kThreads) void rmsnorm_kernel(
-    const uint4* __restrict__ x, const uint4* __restrict__ w, uint4* __restrict__ out, int64_t x_stride, int cols,
+    const pack* __restrict__ x, const pack* __restrict__ w, pack* __restrict__ out, int64_t x_stride, int cols,
     double eps) {
 #pragma clang fp contract(off) reassociate(off)
   __shared__ float part[kWaves];
   const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
   const int first = wave * kWave * kVectors + lane, vectors = cols / kVec;
-  const uint4* row = x + blockIdx.x * x_stride;
+  const pack* row = x + blockIdx.x * x_stride;
   float xs[kVectors][kVec], ws[kVectors][kVec];
+  pack xv[kVectors], wv[kVectors];
 #pragma unroll
   for (int i = 0; i < kVectors; ++i) {
-    const int at = first + i * kWave;
-    const uint4 none = {0, 0, 0, 0};
-    unpack(at < vectors ? row[at] : none, xs[i]);
-    unpack(at < vectors ? w[at] : none, ws[i]);
+    const int at = min(first + i * kWave, vectors - 1);  // past the row: its last vector, not used
+    xv[i] = row[at];
+    wv[i] = w[at];
+  }
+#pragma unroll
+  for (int i = 0; i < kVectors; ++i) {
+    const bool valid = first + i * kWave < vectors;
+    unpack(xv[i], valid, xs[i]);
+    unpack(wv[i], valid, ws[i]);
   }
   float sum = xs[0][0] * xs[0][0];
 #pragma unroll
@@ -87,7 +96,7 @@ __global__ __launch_bounds__(kThreads) void rmsnorm_kernel(
   const float total = (part[0] + part[1]) + (part[2] + part[3]);
   const float mean = __builtin_amdgcn_rcpf(static_cast<float>(cols)) * total;
   const float scale = __builtin_amdgcn_rsqf(static_cast<float>(eps + static_cast<double>(mean)));
-  uint4* dst = out + static_cast<int64_t>(blockIdx.x) * vectors;
+  pack* dst = out + static_cast<int64_t>(blockIdx.x) * vectors;
 #pragma unroll
   for (int i = 0; i < kVectors; ++i) {
     const int at = first + i * kWave;
@@ -99,7 +108,7 @@ __global__ __launch_bounds__(kThreads) void rmsnorm_kernel(
       const float hi = xs[i][2 * e + 1] * scale * (ws[i][2 * e + 1] + 0.f);
       y[e] = bits(lo) | bits(hi) << 16;
     }
-    if (at < vectors) dst[at] = make_uint4(y[0], y[1], y[2], y[3]);
+    if (at < vectors) dst[at] = pack{y[0], y[1], y[2], y[3]};
   }
 }
 
@@ -117,8 +126,8 @@ void rms_norm(const at::Tensor& out, const at::Tensor& x, const at::Tensor& w, d
   if (rows == 0) return;
   hipLaunchKernelGGL(
       (narrow ? rmsnorm_kernel<2> : rmsnorm_kernel<4>), dim3(static_cast<uint32_t>(rows)), dim3(kThreads), 0,
-      at::hip::getCurrentHIPStreamMasqueradingAsCUDA(), static_cast<const uint4*>(x.data_ptr()),
-      static_cast<const uint4*>(w.data_ptr()), static_cast<uint4*>(out.data_ptr()), x.stride(0) / kVec,
+      at::hip::getCurrentHIPStreamMasqueradingAsCUDA(), static_cast<const pack*>(x.data_ptr()),
+      static_cast<const pack*>(w.data_ptr()), static_cast<pack*>(out.data_ptr()), x.stride(0) / kVec,
       static_cast<int>(cols), eps);
   C10_HIP_KERNEL_LAUNCH_CHECK();
 }
