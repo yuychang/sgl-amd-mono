@@ -108,8 +108,9 @@ def moe_weights(rank, device, *, guint):
     return out
 
 
-def moe_reference(x, w, rank):
-    """The MoE as SGLang's unfused decode path computes it."""
+def moe_reference(x, w, rank, lat=None):
+    """The MoE as SGLang's unfused decode path computes it. ``lat``: the bf16 latent, where
+    a check hands it in (``latent_fp4``); else SGLang's own."""
     from aiter import ActivationType, QuantType
     from aiter.fused_moe import fused_moe
 
@@ -129,7 +130,7 @@ def moe_reference(x, w, rank):
     w13, w2 = w["w13"].view(fp4), w["w2"].view(fp4)
     w13.is_shuffled = w2.is_shuffled = True
     y = fused_moe(
-        F.linear(x, w["w_ld"]),
+        F.linear(x, w["w_ld"]) if lat is None else lat,
         w13,
         w2,
         wts.float(),

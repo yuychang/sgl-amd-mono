@@ -11,6 +11,11 @@ The MoE is compared on the seam output the kernel itself produced, read back
 out of its scratch. A wrong seam then cannot hide behind a MoE that agrees
 with whatever it was given.
 
+The quantized latent is compared too, value by value, and has to be SGLang's. The
+exception is ``latent_fp4``'s: one value an input may be the neighbouring FP4 one, if
+its exact value is shown to lie on the rounding edge. It is printed, and ``out`` is
+then judged by the same bounds against SGLang's MoE on that value.
+
 ``--o-proj`` picks o_proj's format: bf16, or a per-channel FP8 one row-major
 (``fp8``) or in AITER's (16, 16) preshuffle (``fp8-shuffled``), the layout
 SGLang stores a Quark FP8 o_proj in for its GEMM. The FP8 reference multiplies
@@ -26,7 +31,9 @@ scratch.
 
 import argparse
 
+import latent_fp4
 import torch
+import torch.nn.functional as F
 from check_common import (
     BF,
     MAX_BLOCKS,
@@ -285,7 +292,22 @@ def main():
             reset=reset,
             o_scale=w["o_scale"],
         )
-        ref_moe = moe_reference(xrow, w, rank)
+        lat, notes, faults = latent_fp4.matched(
+            *latent_fp4.kernel_latent(k2, ROWS, peers.bytes, int(epoch[0])),
+            F.linear(xrow, w["w_ld"]),
+            xrow.double() @ w["w_ld"].double().t(),
+        )
+        ref_moe = moe_reference(xrow, w, rank, lat=lat)
+        if notes:  # every rank: the reference reduces across them
+            before = rel(out, moe_reference(xrow, w, rank))
+        if rank == 0:
+            for line in notes:
+                print(
+                    f"{tag}: matched latent {line}; out rel {before:.4g} without",
+                    flush=True,
+                )
+            for line in faults:
+                print(f"{tag}: latent {line}", flush=True)
         gathered = [torch.empty_like(out) for _ in range(TP)]
         dist.all_gather(gathered, out.contiguous())
         checks = {
@@ -293,6 +315,7 @@ def main():
             "ranks agree": all(torch.equal(gathered[0], g) for g in gathered[1:]),
             "prefix": cos(prefix, ref_prefix) > NUMERICS.bound(f"{seam}.prefix.cosine"),
             "x": cos(xrow, ref_x) > NUMERICS.bound(f"{seam}.x.cosine"),
+            "latent": not faults,
             "out": cos(out, ref_moe) > NUMERICS.bound("k2.out.cosine")
             and rel(out, ref_moe) < NUMERICS.bound("k2.out.rel"),
         }
