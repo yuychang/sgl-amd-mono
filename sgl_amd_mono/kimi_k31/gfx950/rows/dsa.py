@@ -25,6 +25,10 @@ from sgl_amd_mono.kimi_k31.gfx950.rows import host
 
 logger = logging.getLogger(__name__)
 
+# Up to these rows AITER's tuned tiles for the first projection and the gate round two partial sums to bf16 before they
+# add them. SGLang's own path runs both on every row of the batch, where hipBLASLt adds once.
+HIPBLASLT_ROWS = 1024
+
 SGLANG_READS = {
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "fused_qk_rmsnorm_bf16",
@@ -95,12 +99,19 @@ def refusal(layers) -> Optional[str]:
             ("w_kc", attn.w_kc, (heads, NOPE, KV_LATENT)),
             ("w_vc", attn.w_vc, (heads, KV_LATENT, VALUE)),
             ("g_proj", attn.g_proj.weight, (host.COLUMNS, host.HIDDEN)),
+            (
+                "fused_qkv_a_proj_with_mqa",
+                attn.fused_qkv_a_proj_with_mqa.weight,
+                (Q_LATENT + KV_LATENT + ROPE, host.HIDDEN),
+            ),
         )
         for name, weight, shape in want:
             if weight.dtype != torch.bfloat16 or tuple(weight.shape) != shape:
                 return f"{name} is {weight.dtype} {tuple(weight.shape)}, not bf16 {shape}"
         if attn.g_proj.bias is not None:
             return "an output gate with a bias"
+        if attn.fused_qkv_a_proj_with_mqa.bias is not None:
+            return "a first projection with a bias"
         if attn.skip_topk or attn.next_skip_topk:
             return "layers that share one top-k"
         if attn.indexer is None or not attn.indexer.fp4_index_k:
@@ -196,7 +207,8 @@ class RowsAttention:
         latent = self._sparse(q_nope, heads[..., NOPE:], kv, top, batch)
         core = q.new_empty(valid, HEADS, VALUE)
         torch.bmm(latent.transpose(0, 1), attn.w_vc_qrep, out=core.transpose(0, 1))
-        core = kimi_k3_mla_output_gate(core.flatten(1, 2), a16w16_linear(x, self.gate))
+        gemm = torch.nn.functional.linear if valid <= HIPBLASLT_ROWS else a16w16_linear
+        core = kimi_k3_mla_output_gate(core.flatten(1, 2), gemm(x, self.gate))
         out = x.new_empty((size, host.HIDDEN))
         host.whole_product(core, self.o_proj_weight, out[:valid])
         return out
@@ -208,9 +220,12 @@ class RowsAttention:
         )
 
         attn = self.attn
-        q, kv = attn.prepare_qkv_latent(x, batch).split(
-            [Q_LATENT, KV_LATENT + ROPE], dim=-1
-        )
+        if x.shape[0] <= HIPBLASLT_ROWS:
+            weight = attn.fused_qkv_a_proj_with_mqa.weight
+            latent = torch.nn.functional.linear(x, weight)
+        else:
+            latent = attn.prepare_qkv_latent(x, batch)
+        q, kv = latent.split([Q_LATENT, KV_LATENT + ROPE], dim=-1)
         q_norm, kv_norm = attn.q_a_layernorm, attn.kv_a_layernorm
         q, k_nope = fused_qk_rmsnorm_bf16(
             q,

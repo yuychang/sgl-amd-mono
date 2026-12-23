@@ -224,7 +224,6 @@ def world(monkeypatch):
     from sglang.srt.layers.quantization import unquant_hip
     from sglang.srt.mem_cache import memory_pool
     from sglang.srt.model_executor import forward_context
-    from sglang.srt.models import kimi_k3
     from sglang.srt.models.deepseek_common.attention_forward_methods import (
         forward_mla_rocm,
     )
@@ -236,7 +235,6 @@ def world(monkeypatch):
     put = lambda owner, name, f: monkeypatch.setattr(owner, name, f, raising=False)  # noqa: E731
     put(forward_mla_rocm, "fused_qk_rmsnorm_bf16", lambda q, a, e, k, b, f: (q * 2, k * 3))  # fmt: skip
     put(unquant_hip, "a16w16_linear", F.linear)
-    put(kimi_k3, "_k3_bf16_gemm", lambda x, w, out: out.copy_(F.linear(x, w)))
     put(mla_output_gate, "kimi_k3_mla_output_gate", lambda x, g: x * g.sigmoid())
     put(triton_sparse_mla, "triton_sparse_mla_fwd", _attend)
     put(memory_pool, "KVWriteLoc", SimpleNamespace(for_layer=lambda b, layer: b.out_cache_loc))
@@ -304,6 +302,7 @@ def _attention(w, rank):
         indexer=indexer,
         layer_id=6,
         prepare_qkv_latent=lambda x, b: F.linear(x, w.latent),
+        fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=w.latent),
         q_a_layernorm=norm,
         kv_a_layernorm=norm,
         q_b_proj_qrep_weight=w.qb,
@@ -327,6 +326,31 @@ def test_a_ranks_rows_are_those_of_the_whole_layer(world, rank):
     assert loc == "there" and torch.allclose(kv, torch.cat([k, kr], -1))
     assert torch.allclose(world.stored["index"], F.linear(world.x, world.wk))
     assert world.metadata.shard_q_bounds is None
+
+
+@pytest.mark.parametrize("rows_a_rank, tuned", ((4, []), (3, ["front", "q_b", "gate"])))
+def test_few_rows_take_no_tuned_tile(world, monkeypatch, rows_a_rank, tuned):
+    """The first projection and the gate; the whole Q weight's tiles add once at any row count."""
+    from sglang.srt.layers.quantization import unquant_hip
+
+    monkeypatch.setattr(dsa, "HIPBLASLT_ROWS", rows_a_rank)
+    asked = []
+    attention, mine = _attention(world, 3)
+    front = attention.attn.prepare_qkv_latent
+
+    def first(x, batch):
+        asked.append("front")
+        return front(x, batch)
+
+    def tile(x, weight):
+        asked.append("gate" if weight is attention.gate else "q_b")
+        return F.linear(x, weight)
+
+    attention.attn.prepare_qkv_latent = first
+    monkeypatch.setattr(unquant_hip, "a16w16_linear", tile)
+    out = attention.attend(world.x[mine], TOKENS, _batch(out_cache_loc="there"))
+    assert torch.allclose(out, world.every_row()[mine], atol=1e-5)
+    assert asked == (tuned or ["q_b"])
 
 
 @pytest.mark.parametrize("budget_rows", (100, 2))
@@ -418,6 +442,7 @@ def _layer(**changes):
         w_kc=meta(12, 128, 512),
         w_vc=meta(12, 512, 128),
         g_proj=SimpleNamespace(weight=meta(1536, 7168), bias=None),
+        fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=meta(2112, 7168), bias=None),
         skip_topk=False,
         next_skip_topk=False,
         rotary_emb=None,
