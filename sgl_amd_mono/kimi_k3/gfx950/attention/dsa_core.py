@@ -42,10 +42,11 @@ class DsaCoreBuild(msgspec.Struct, frozen=True):
     timeline: bool = False
     fault_site: int = 0
     fault_after: int = 0
+    one_store: bool = False  # as ``IndexSplitBuild``'s
 
     @property
     def index(self) -> ip.IndexSplitBuild:
-        return ip.IndexSplitBuild(rows=sc.ROWS, pages=self.pages)
+        return ip.IndexSplitBuild(rows=sc.ROWS, pages=self.pages, one_store=self.one_store)
 
 
 def scratch_bytes() -> int:
@@ -105,7 +106,8 @@ def build(key: DsaCoreBuild):
     keyed = (*key_tuple(key, SOURCES), ("flags", flags))
 
     @flyc.kernel(
-        name=f"k3_mono_dsa_core_p{key.pages}_t{int(key.timeline)}",
+        name=f"k3_mono_dsa_core_p{key.pages}_t{int(key.timeline)}"
+        + ("_st" if key.one_store else ""),
         known_block_size=[THREADS, 1, 1],
     )
     def dsa_core(
