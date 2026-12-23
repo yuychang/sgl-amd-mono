@@ -29,7 +29,7 @@ import os
 
 import torch
 
-from sgl_amd_mono.kimi_k31.opt import OPT_BANK_ROW
+from sgl_amd_mono.kimi_k31.opt import OPT_BANK_ROW, OPT_EXPERTS
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
@@ -597,14 +597,21 @@ def _routed_a8w4(moe):
     return fn if fn is not None else getattr(hip, "_forward_routed_a8w4", None)
 
 
-def _routed(moe, lat, logits, ids, w, out, sortv=None):
+def _routed(moe, lat, logits, ids, w, out, sortv=None, experts=None):
     """SGLang's ``KimiK3MoE._forward_routed(lat, logits, lat, out)``, with the launch's (ids, w) in place of
-    ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer)."""
+    ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer).
+    ``experts`` (OPT_EXPERTS): (this layer's weights, buffers) of ``gfx950.experts``, which then runs on ``sortv``.
+    """
     if not _launch_topk_ok(moe):
         return moe._forward_routed(lat, logits, lat, out)
     fn = _routed_a8w4(moe)
     if fn is not None and fn(lat, logits, lat, out):
         return
+    if experts is not None and sortv is not None and sortv["kind"] == "aux16":
+        from sgl_amd_mono.kimi_k31.gfx950 import experts as ex
+
+        if ex.MIN_ROWS <= lat.shape[0] <= ex.MAX_ROWS:
+            return ex.run(lat, sortv, experts[0], out, experts[1])
     _experts(moe, lat, ids, w, out, sortv)
 
 
@@ -1077,6 +1084,7 @@ class Wide:
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.cols = slice(rank * SL, (rank + 1) * SL)
         self.kda_ready = False
+        self.expert_w, self.expert_bufs = {}, None  # OPT_EXPERTS: _expert_operands
         _say(
             f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {len(dsa_idx)} dsa_post layers"
             + (f" ({dsa_idx[0]} .. {dsa_idx[-1]})" if dsa_idx else "")
@@ -1516,6 +1524,30 @@ class Wide:
             gram_cached=gram_cached,
         )[0]
 
+    def _expert_operands(self, pk):
+        """OPT_EXPERTS: a layer's expert weights and the buffers every launch of ``gfx950.experts`` shares."""
+        if not _layer_opt() & OPT_EXPERTS:
+            return None
+        from sgl_amd_mono.kimi_k31.gfx950 import experts as ex
+
+        if self.expert_bufs is None:
+            rows = min(max(self.buckets), ex.MAX_ROWS)
+            self.expert_bufs = ex.alloc(rows, self.device)
+        if pk.i not in self.expert_w:
+            self.expert_w[pk.i] = ex.weights(pk.moe)
+        return self.expert_w[pk.i], self.expert_bufs
+
+    def _warm_experts(self, b, bufs):
+        """One launch of ``gfx950.experts`` on the sort and the zeroed output bucket ``b``'s last launch left."""
+        from sgl_amd_mono.kimi_k31.gfx950 import experts as ex
+
+        sortv = bufs["sortv"]
+        if not (sortv and sortv["kind"] == "aux16" and ex.MIN_ROWS <= b <= ex.MAX_ROWS):
+            return 0
+        w, shared = self._expert_operands(next(iter(self.layers.values())))
+        ex.run(bufs["lat"][:b], sortv, w, bufs["lat_p"][1][:b], shared)
+        return 1
+
     def warmup(self, buckets=None):
         """Compile every non-capture variant of every bucket by launching it once on
         the real weights and dummy activations, with no KDA state (every slot -1).
@@ -1649,6 +1681,8 @@ class Wide:
                     torch.cuda.current_stream(),
                 )
                 n += 1
+            if _layer_opt() & OPT_EXPERTS:
+                n += self._warm_experts(b, bufs)
             torch.cuda.synchronize()
         _say(f"warmup: {n} launches compiled and run in {time.time() - t0:.0f} s")
 
@@ -1919,6 +1953,7 @@ class Wide:
             bufs["w"][:rows],
             bufs["lat_p"][cur][:rows],
             sortv=bufs["sortv"] if rows == b else None,
+            experts=self._expert_operands(pk),
         )
         return cur
 
@@ -2112,6 +2147,7 @@ class Wide:
                     lat_p[:rows],
                     # the launch sorted all b rows: usable only when the step fills its bucket (pad = M = rows)
                     sortv=bufs["sortv"] if rows == b else None,
+                    experts=self._expert_operands(pk),
                 )
                 ping = cur
             # leave: the last layer's MoE tail on SGLang
