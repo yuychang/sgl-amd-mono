@@ -32,7 +32,10 @@ SGLANG_READS = {
     ),
     "srt/models/deepseek_v2.py": (
         "prepare_qkv_latent",
+        "q_b_proj",
         "q_b_proj_qrep_weight",
+        "w_kc",
+        "w_vc",
         "w_kc_qrep",
         "w_vc_qrep",
     ),
@@ -56,6 +59,7 @@ SGLANG_READS = {
     "srt/mem_cache/memory_pool.py": ("KVWriteLoc",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/runtime_context.py": ("get_parallel",),
+    "srt/arg_groups/fields/parallel.py": ("dcp_replicate_q_proj",),
     "srt/state_capturer/indexer_topk.py": ("get_global_indexer_capturer",),
     "kernels/ops/attention/dsa/fp4_index_hip.py": ("Fp4IndexQuery",),
     "kernels/ops/attention/dsa/triton_sparse_mla.py": ("triton_sparse_mla_fwd",),
@@ -78,28 +82,26 @@ def refusal(layers) -> Optional[str]:
 
     if "attend_on_rows" not in inspect.getsource(import_module(HOOKED)):
         return "this SGLang hands no attention input on row shards"
-    if get_parallel().attn_dcp_size != rows.WORLD:
-        return f"DCP {get_parallel().attn_dcp_size}, it is laid out for {rows.WORLD}"
+    p = get_parallel()
+    if p.attn_dcp_size != rows.WORLD:
+        return f"DCP {p.attn_dcp_size}, it is laid out for {rows.WORLD}"
+    if not p.dcp_replicate_q_proj:
+        return "no whole Q and V weights: start the server with --dcp-replicate-q-proj"
+    heads = HEADS // rows.WORLD
     for layer in layers:
         attn = layer.self_attn
-        want = {
-            "q_b_proj_qrep_weight": (HEADS * (NOPE + ROPE), Q_LATENT),
-            "w_kc_qrep": (HEADS, NOPE, KV_LATENT),
-            "w_vc_qrep": (HEADS, KV_LATENT, VALUE),
-        }
-        for name, shape in want.items():
-            weight = getattr(attn, name, None)
-            if weight is None:
-                return f"no {name}: start the server with --dcp-replicate-q-proj"
+        # SGLang puts the whole Q and V weights together later, from these
+        want = (
+            ("q_b_proj", attn.q_b_proj.weight, (heads * (NOPE + ROPE), Q_LATENT)),
+            ("w_kc", attn.w_kc, (heads, NOPE, KV_LATENT)),
+            ("w_vc", attn.w_vc, (heads, KV_LATENT, VALUE)),
+            ("g_proj", attn.g_proj.weight, (host.COLUMNS, host.HIDDEN)),
+        )
+        for name, weight, shape in want:
             if weight.dtype != torch.bfloat16 or tuple(weight.shape) != shape:
                 return f"{name} is {weight.dtype} {tuple(weight.shape)}, not bf16 {shape}"
-        gate = attn.g_proj.weight
-        if (
-            gate.dtype != torch.bfloat16
-            or tuple(gate.shape) != (host.COLUMNS, host.HIDDEN)
-            or attn.g_proj.bias is not None
-        ):
-            return f"an output gate that is not a bf16 [{host.COLUMNS}, {host.HIDDEN}] weight alone"
+        if attn.g_proj.bias is not None:
+            return "an output gate with a bias"
         if attn.skip_topk or attn.next_skip_topk:
             return "layers that share one top-k"
         if attn.indexer is None or not attn.indexer.fp4_index_k:
@@ -169,6 +171,7 @@ class RowsAttention:
         attn = self.attn
         size, valid = host.shard(tokens, self.rank)
         assert x.shape[0] == valid, (x.shape[0], valid)
+        assert attn.w_vc_qrep is not None, "SGLang made no whole Q and V weights"
         q, k_nope, k_rope = self._latents(x, batch)
         query, key, _ = attn.indexer._get_q_k_bf16(q, x, None, False, batch)
         heads = a16w16_linear(q, attn.q_b_proj_qrep_weight).view(-1, HEADS, NOPE + ROPE)

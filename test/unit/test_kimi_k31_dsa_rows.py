@@ -182,9 +182,9 @@ def test_the_gate_is_put_together_by_rows():
 def _layer(**changes):
     meta = lambda *shape: torch.empty(*shape, dtype=BF, device="meta")  # noqa: E731
     attn = dict(
-        q_b_proj_qrep_weight=meta(96 * 192, 1536),
-        w_kc_qrep=meta(96, 128, 512),
-        w_vc_qrep=meta(96, 512, 128),
+        q_b_proj=SimpleNamespace(weight=meta(12 * 192, 1536)),
+        w_kc=meta(12, 128, 512),
+        w_vc=meta(12, 512, 128),
         g_proj=SimpleNamespace(weight=meta(1536, 7168), bias=None),
         skip_topk=False,
         next_skip_topk=False,
@@ -197,14 +197,15 @@ def _layer(**changes):
 def test_a_layer_it_is_not_made_for_is_refused(monkeypatch):
     from sglang.srt import runtime_context
 
-    parallel = SimpleNamespace(attn_dcp_size=8)
+    parallel = SimpleNamespace(attn_dcp_size=8, dcp_replicate_q_proj=True)
     monkeypatch.setattr(runtime_context, "get_parallel", lambda: parallel)
     assert dsa.refusal([_layer()]) is None
-    assert "dcp-replicate-q-proj" in dsa.refusal([_layer(), _layer(w_vc_qrep=None)])
-    assert "w_kc_qrep" in dsa.refusal([_layer(w_kc_qrep=torch.empty(2, 2))])
+    assert "w_kc is" in dsa.refusal([_layer(), _layer(w_kc=torch.empty(2, 2))])
     assert "top-k" in dsa.refusal([_layer(next_skip_topk=True)])
     assert "RoPE" in dsa.refusal([_layer(rotary_emb=object())])
     fp8 = SimpleNamespace(fp4_index_k=False, skip_rope=True)
     assert "FP4" in dsa.refusal([_layer(indexer=fp8)])
+    parallel.dcp_replicate_q_proj = False
+    assert "dcp-replicate-q-proj" in dsa.refusal([_layer()])
     parallel.attn_dcp_size = 1
     assert "DCP 1" in dsa.refusal([_layer()])
