@@ -19,7 +19,7 @@ TAIL_ROWS = (1, 8, 17, 24, 25, 66, 96, 97, 128, 129, 144)
 # rows, context and the step the scores are rounded to: one chunk a row, several, ties that need the full rows
 TOPK_CASES = ((8, 43520, 0.0), (48, 43520, 0.02), (6, 300000, 0.0), (144, 9000, 0.0))
 # the front's: a block a chunk, and at 1M eight chunks a row, more than its select has blocks from 24 rows on
-FRONT_CASES = ((8, 43520, 0.0), (16, 300000, 0.02), (24, 1048576, 0.0), (32, 1048576, 0.02))  # fmt: skip
+FRONT_CASES = ((8, 43520, 0.0), (16, 300000, 0.02), (18, 1048576, 0.02), (24, 1048576, 0.0), (32, 1048576, 0.02))  # fmt: skip
 PATTERN = 0xA5
 
 pytestmark = pytest.mark.skipif(
