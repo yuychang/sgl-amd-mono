@@ -59,7 +59,7 @@ from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.kimi_k31.gfx950 import draft_post_mlp as dpm
-from sgl_amd_mono.kimi_k31.gfx950 import draft_qkv, rmsnorm
+from sgl_amd_mono.kimi_k31.gfx950 import draft_qkv, gemm, rmsnorm
 from sgl_amd_mono.kimi_k31.opt import OPT_POLL_FENCE
 from sgl_amd_mono.kimi_k31.own import OWN
 from sgl_amd_mono.kimi_k31.wide import _layer_opt
@@ -1578,6 +1578,11 @@ def _build(model, hf_config, ctx) -> _Draft | _StockDraft:
     )
     if "norm" in OWN:
         rmsnorm.install(model)
+    if "gemm" in OWN:
+        # also the request counts between two widths, which SGLang's own draft forward runs
+        per = _tokens_per_request(model)
+        rows = range(per, max(agreed_widths) + 1, per)
+        gemm.install(gemm.DRAFT_SHAPES, rows, model.norm.weight.device)
     if MARKOV:
         from sgl_amd_mono.kimi_k31 import draft_markov_host as markov
 

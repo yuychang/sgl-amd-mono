@@ -28,7 +28,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
-from sgl_amd_mono.kimi_k31.gfx950 import rmsnorm
+from sgl_amd_mono.kimi_k31.gfx950 import gemm, rmsnorm
 from sgl_amd_mono.kimi_k31.own import OWN
 from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
 
@@ -146,6 +146,8 @@ def _build(model, hf_config, ctx):
         _own_gather(model, built.runner.device)
     if "norm" in OWN:
         rmsnorm.install(model)
+    if "gemm" in OWN:
+        gemm.install(gemm.TARGET_SHAPES, ctx.widths, built.runner.device)
     if DCP8:
         context = k3._text_config(hf_config).context_len
         _install_dcp8(model, built.runner, ctx.widths, context)
