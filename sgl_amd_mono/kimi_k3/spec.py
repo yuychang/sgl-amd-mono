@@ -96,6 +96,9 @@ INDEX_SPLIT = os.environ.get("SGLANG_AMD_MONO_K3_INDEX_SPLIT", "0") == "1"
 # SGLANG_AMD_MONO_K3_SPARSE_CORE=1: at DCP1, the 8-row verify step's sparse attention, V absorb and
 # output gate as one launch (gfx950/attention/sparse_core.py). Off until it is served.
 SPARSE_CORE = os.environ.get("SGLANG_AMD_MONO_K3_SPARSE_CORE", "0") == "1"
+# SGLANG_AMD_MONO_K3_DSA_CORE=1: both of the above as one launch (gfx950/attention/dsa_core.py), in
+# their place where they are on too. Off until it is served.
+DSA_CORE = os.environ.get("SGLANG_AMD_MONO_K3_DSA_CORE", "0") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
 # SGLANG_AMD_MONO_K3_TILED=0/1, default on at DCP1 only: the narrow launches read their bf16
@@ -121,6 +124,13 @@ KDA_LAYER = os.environ.get("SGLANG_AMD_MONO_K3_KDA_LAYER", "0") == "1"
 # SGLANG_AMD_MONO_K3_KDA_X_DIRECT=1: that launch's KDA tasks read x from memory straight into
 # LDS (KdaLayerBuild.x_direct), the same bits. Nothing without KDA_LAYER.
 KDA_X_DIRECT = os.environ.get("SGLANG_AMD_MONO_K3_KDA_X_DIRECT", "0") == "1"
+# SGLANG_AMD_MONO_K3_MLP_SEAM=1: the 8-row launches run the MLP's residual seam with four CTAs a row
+# (gfx950/stages/quarter_seam.py) in every layer that writes no bank row. The updated prefix, the bank and the
+# KDA state keep their bits; the MLP's x is summed in another order, so the layer's output does not.
+MLP_SEAM = os.environ.get("SGLANG_AMD_MONO_K3_MLP_SEAM", "0") == "1"
+# SGLANG_AMD_MONO_K3_FOUR_LAYERS=1: a DSA layer's K2 and the three KDA layers behind it as one launch
+# (gfx950/kda_run.py, ``head``), the bits of the separate ones. Nothing without KDA_LAYER, KDA_X_DIRECT and MLP_SEAM.
+FOUR_LAYERS = os.environ.get("SGLANG_AMD_MONO_K3_FOUR_LAYERS", "0") == "1"
 DCP_SIZES = (1, 8)
 
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``:
@@ -786,7 +796,7 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
-    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host
+    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host, kda_run_host
     from sgl_amd_mono.kimi_k3.gfx950.runner import K3MonoRunner
 
     backbone = _backbone(model)
@@ -795,7 +805,7 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     # the peer handshake is collective: every rank reaches it here
     runner = K3MonoRunner(p.tp_size, p.tp_rank, p.tp_group.cpu_group, device)
     runner.set_deadline(ctx.deadline_s)
-    layers, batches = {}, {}
+    layers, batches, runs = {}, {}, {}
     for rows in narrow_widths:
         for i in _covered_layers(hf_config):
             packed = _weights(backbone.layers[i], i, rows, runner)
@@ -812,7 +822,9 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         #
         # K1's conv rows come from its batch, so that is built first.
         batches[rows] = k1_mod.build_batch(layers[rows], device)
-        _warmup(runner, layers[rows], rows)
+        if FOUR_LAYERS:
+            runs[rows] = kda_run_host.runs_of(layers[rows])
+        _warmup(runner, layers[rows], rows, runs.get(rows, {}))
     if tiled_enabled():
         logger.info(
             "monokernel: SGLANG_AMD_MONO_K3_TILED is on: narrow launches read tiled "
@@ -825,9 +837,17 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
             p.tp_rank,
         )
     built = _Built(model, runner, layers, batches)
-    if INDEX_SPLIT:
+    if FOUR_LAYERS:
+        built.runs = runs
+        logger.info(
+            "monokernel: SGLANG_AMD_MONO_K3_FOUR_LAYERS is on: DSA layers launched with the three KDA layers behind them, by rows: %s",
+            {rows: sorted(r) for rows, r in runs.items()},
+        )
+    if DSA_CORE:
+        built.dsa_core = _build_dsa_core(layers, runner, p.tp_group.cpu_group)
+    if INDEX_SPLIT and built.dsa_core is None:
         built.index_split = _build_index_split(layers, runner, p.tp_group.cpu_group)
-    if SPARSE_CORE:
+    if SPARSE_CORE and built.dsa_core is None:
         built.sparse_core = _build_sparse_core(layers, runner, p.tp_group.cpu_group)
     return built
 
@@ -856,6 +876,21 @@ def _build_sparse_core(by_width: dict, runner, group):
         logger.warning("monokernel: no one-launch sparse attention: %s", why)
         return None
     return host.SparseCore(runner, group)
+
+
+def _build_dsa_core(by_width: dict, runner, group):
+    """The joined index select and attention of the MAX_ROWS-row step, or None, logged, where
+    a rank cannot run it. Collective."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import dsa_core_host as host
+    from sgl_amd_mono.kimi_k3.gfx950.attention import index_split_host
+
+    packed = by_width.get(MAX_ROWS, {})
+    layers = [p.module for p in packed.values() if p.mla is not None]
+    why = index_split_host.agreed(host.refusal(layers), group)
+    if why is not None:
+        logger.warning("monokernel: no joined DSA launch: %s", why)
+        return None
+    return host.DsaCore(runner, index_split_host.table_width(layers), group)
 
 
 def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
@@ -927,7 +962,7 @@ def _wide_build_rows(widths, L: int) -> list:
     return [w for w in widths if w in mine]
 
 
-def _warmup(runner, packed_layers: dict, rows: int) -> None:
+def _warmup(runner, packed_layers: dict, rows: int, runs: dict) -> None:
     """Launch every layer once at this width, before any graph capture."""
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
     from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
@@ -982,6 +1017,13 @@ def _warmup(runner, packed_layers: dict, rows: int) -> None:
                 kda_layer_host.warmup(runner, packed, stream, blocks, out)
             else:
                 _k2_launch(runner, packed, core, runner.prefix[:rows], blocks, out)
+    if runs:
+        from sgl_amd_mono.kimi_k3.gfx950 import kda_run_host
+
+        runner.step_begin()
+        stream = torch.zeros_like(out)
+        for run in runs.values():
+            kda_run_host.warmup(runner, run, core, stream, bank(run.key.k2.nblocks), out)
     torch.cuda.synchronize()
 
 
@@ -1009,6 +1051,8 @@ NUMERICS = Numerics(
         # the same slots. The formats and the places it rounds are theirs, the sums run in
         # another order: 98.0% to 99.97% of the values bit-equal, rel at most 5.1e-4 on 8x MI355X.
         "sparse_core.core.rel": 0.001,
+        # The joined launch: the bits sparse_core gives on the slots it reports.
+        "dsa_core.core.max_abs": 0.0,
         # The seam: slice, gate, mix, then the FFN input norm. Also exact.
         "k2.x.cosine": 1.0 - 1e-7,
         # The same two on a Quark FP8 o_proj (check_k2 --o-proj fp8*). Not exact:
@@ -1231,6 +1275,17 @@ def _k2_blocks(layer) -> int:
     return layer.prev_valid_blocks + int(layer.is_block_write_layer)
 
 
+def _k2_opt(layer, rows: int) -> int:
+    """This layer's K2 options. A bank-writing layer keeps the 56-column seam: its attention seam stores the bank
+    row that the MLP seam reads back in the same launch, and only the same CTA sees that store for certain."""
+    from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
+
+    opt = k2.K2_OPT if K2_OPT is None else int(K2_OPT)
+    if MLP_SEAM and rows == MAX_ROWS and not layer.is_block_write_layer:
+        opt |= k2.OPT_QUARTERS
+    return opt
+
+
 def _weights(layer, i: int, rows: int, runner) -> _Layer:
     """This layer's build key at one launch width. The weights themselves are
     read in place at launch, so nothing is packed or copied here."""
@@ -1251,7 +1306,7 @@ def _weights(layer, i: int, rows: int, runner) -> _Layer:
             out_eps=layer.post_attention_layernorm.variance_epsilon,
             ln_eps=moe.routed_expert_norm.variance_epsilon,
             reset=layer.is_block_write_layer,
-            opt=k2.K2_OPT if K2_OPT is None else int(K2_OPT),
+            opt=_k2_opt(layer, rows),
             guint=_gu_interleaved(moe),
             ofmt=ofmt,
             fault_site=runner.fault_site,
@@ -1534,6 +1589,10 @@ class _Built:
 
     index_split = None  # index_split_host.IndexSplit, under INDEX_SPLIT
     sparse_core = None  # sparse_core_host.SparseCore, under SPARSE_CORE
+    dsa_core = None  # dsa_core_host.DsaCore, under DSA_CORE: in place of the two above
+    runs: dict = {}  # {launch width: {DSA layer: kda_run_host.Run}}, under FOUR_LAYERS
+    _launched: Any = None  # (the last layer an earlier layer's run has launched, its output)
+    _ran = 0  # the runs launched in this step
 
     def __init__(self, model, runner, by_width: dict, k1_by_width: dict) -> None:
         self.model = model
@@ -1605,6 +1664,7 @@ class _Built:
         k1_batch = self._k1_by_width[self._plan.key.rows]
         self._k1_state = k1_mod.prepare(k1_batch, forward_batch)
         self._k1_engaged = []
+        self._launched, self._ran = None, 0
         self._check_handoff = []
         hidden = m.embed_tokens(input_ids) if input_embeds is None else input_embeds
         start(forward_batch)
@@ -1625,6 +1685,13 @@ class _Built:
         # Once a step, after the last layer: the conv inputs handed back to
         # SGLang's speculative window, which only reads them at accept.
         k1_mod.finish(k1_batch, self._k1_state, self._k1_engaged)
+        built = self.runs.get(self._plan.key.rows)
+        if built and torch.cuda.is_current_stream_capturing():
+            # a replay launches exactly what its capture did
+            logger.info(
+                "monokernel: graph captured at %d rows: %d of %d four-layer launches, %d layers fell back to their own",
+                self._plan.key.rows, self._ran, len(built), sum(len(r.layers) for r in built.values()) - 4 * self._ran,
+            )  # fmt: skip
         if self._check:
             from sgl_amd_mono.kimi_k3 import check as check_mod
 
@@ -1665,6 +1732,16 @@ class _Built:
                     out = fold(out, forward_batch)
             return out
         bank = self.backbone.attn_bank.current
+        if self._launched is not None:
+            last, out = self._launched
+            self._k1_engaged.append(i)
+            if packed.key.reset:
+                bank._count_write(None)  # the run wrote the bank row
+            assert i <= last and bank.num_valid_blocks == packed.key.nblocks
+            if i == last:
+                self._launched = None
+            # before the last layer nothing reads this: the run has that layer's input itself
+            return set_written(out, forward_batch)
         if packed.fused is not None and self._takes_fused(packed, hidden, bank):
             from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host
 
@@ -1674,10 +1751,34 @@ class _Built:
             )
             return set_written(out, forward_batch)
         core = self._core(layer, packed, hidden, bank, forward_batch, zero_allocator)
-        out = _launch(self.runner, packed, bank, core, forward_batch)
+        run = self.runs.get(self._plan.key.rows, {}).get(i)
+        out = None if run is None else self._launch_run(run, packed, bank, core, forward_batch)
+        if out is None:
+            out = _launch(self.runner, packed, bank, core, forward_batch)
         # The launch folded the residual in, so the stream is written rather
         # than finished through ffn_boundary.
         return set_written(out, forward_batch)
+
+    def _launch_run(self, run, packed, bank, core, forward_batch):
+        """This DSA layer's K2 and the KDA layers behind it -> this layer's output, or None: the separate launches."""
+        from sglang.srt.layers.layer_boundary.residual.batch import written_residual
+
+        from sgl_amd_mono.kimi_k3.gfx950 import kda_run_host
+
+        stream, core = written_residual(forward_batch), core.contiguous()
+        # what the first KDA layer's launch asks of a step; the others differ from it only by what the build fixed
+        kept = self.backbone.dspark_layers_to_capture
+        if not kda_run_host.leaves(run, kept) or not self._takes_fused(run.layers[1], stream, bank):
+            return None
+        _check(packed, core, stream, bank, core.shape[0])
+        got = kda_run_host.launch(self.runner, run, stream, core, bank, self._k1_state)
+        if got is None:
+            logger.warning("monokernel: no operand table for the run from layer %d in this capture: separate launches", packed.i)
+            return None
+        out, last = got
+        self._ran += 1
+        self._launched = (packed.i + len(run.layers) - 1, last)
+        return out
 
     def _takes_fused(self, packed, hidden, bank) -> bool:
         """The merged launch takes what K1 takes; the check mode scores K1's own output."""
@@ -1766,6 +1867,11 @@ class _Built:
         attn.indexer.__dict__["_mono_pre"] = {
             "q": out["idx_q"], "k": out["idx_k"], "w": out["idx_w"],
         }  # fmt: skip
+        settled = None
+        if self.dsa_core is not None and rows == MAX_ROWS:
+            topk, attend, settled = self.dsa_core.hooks_of(packed.i, attn, out["gate"])
+            attn.indexer.__dict__["_mono_topk"] = topk
+            attn.attn_mqa.__dict__["_mono_sparse"] = attend
         if self.index_split is not None and rows == self.index_split.rows:
             attn.indexer.__dict__["_mono_topk"] = self.index_split.topk_of(packed.i)
         if self.sparse_core is not None and rows == MAX_ROWS:
@@ -1773,7 +1879,10 @@ class _Built:
                 packed.i, attn, out["gate"]
             )
         try:
-            return self._pre_o_proj(layer, x, forward_batch, zero_allocator)
+            core = self._pre_o_proj(layer, x, forward_batch, zero_allocator)
+            if settled is not None:
+                settled()
+            return core
         finally:
             attn.__dict__.pop("_mono_pre", None)
             attn.indexer.__dict__.pop("_mono_pre", None)

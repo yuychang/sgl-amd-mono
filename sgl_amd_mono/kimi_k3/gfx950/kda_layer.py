@@ -20,6 +20,8 @@ Every wave's hand-off stores are issued before a wave of its CTA polls (``order`
 two launches do not have): a polling wave can keep the others of its CTA from issuing.
 """
 
+from types import SimpleNamespace
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
@@ -29,7 +31,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.ops import KernArgs, ld_i32, sload64, uniform
+from sgl_amd_mono.common.ops import KernArgs, fresh, ld_i32, sload64, uniform, wait_vmem
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -55,15 +57,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     PROJ,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stages.route8 import stage_route8
-from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
-    slice_loads,
-    slice_loads_split,
-    stage_gate,
-    stage_mix,
-    stage_slice,
-    stage_slice_blocks,
-    stage_slice_prefix,
-)
 from sgl_amd_mono.kimi_k3.gfx950.stamps import mark, stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
@@ -89,6 +82,14 @@ class KdaLayerBuild(msgspec.Struct, frozen=True):
     k1: kda.KdaPreBuild
     k2: k2.K2Build
     x_direct: bool = False  # the KDA tasks' CTAs take x from memory straight into LDS
+    # >= 0: no in_proj on the seam's CTAs, whose weights came only after it (``kda_run.KdaRunBuild.ahead``)
+    ahead: int = -1
+    twin: bool = False  # timing checks: the same launch with a block that never runs, so another register allocation and layout
+    # diagnostic only, never served: two seam types in a bank-writing layer, 1 as the plain store and load left it, 2 with
+    # the row stored and loaded device-coherent
+    bank_diag: int = 0
+    mlp_seam_only: bool = False  # the seam K2's options name before K2 alone; K1's stays the 56 columns, its bits too
+    drain: bool = False  # a timeline build that waits for in_proj's weights before x: ``kda.weights_out``
 
 
 def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
@@ -100,7 +101,8 @@ def supported(k1: kda.KdaPreBuild, k2_key: k2.K2Build) -> bool:
         and not (k1.delta or k1.debug or k1.init_committed)
         and k2_key.nblocks == k1.nblocks + int(k1.write_idx >= 0)
         and k2_key.reset == (k1.write_idx >= 0)
-        and k2_key.opt & ~(k2.OPT_ROUTE8 | k2.OPT_TABLE_FIRST) == k2.K2_OPT
+        and k2_key.opt & ~(k2.OPT_ROUTE8 | k2.OPT_TABLE_FIRST | k2.OPT_SETTLE | k2.OPT_SEAMS) == k2.K2_OPT
+        and k2_key.opt & k2.OPT_SEAMS != k2.OPT_AR_ROWS
         and k2_key.ofmt == k2a.O_BF16
         and k2_key.fold
         and k2_key.reduce
@@ -179,6 +181,10 @@ def stage_oproj(c, bid):
     zero = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(8)]
     ops = [_o_issue(c, t0 + O_N * j, zero) for j in range(O_ROUNDS)]
     load_core(c)
+    if const_expr(c.get("loads_done", False)):
+        # every load is back: nothing is waited for here, but the compiler otherwise asks for the weights
+        # again after the first task's pushes, and on gfx9 that wait counts the pushes too
+        wait_vmem()
     mark(c, 25)
     for j in range_constexpr(O_ROUNDS):
         t = t0 + O_N * j
@@ -188,16 +194,117 @@ def stage_oproj(c, bid):
             mark(c, 26)
 
 
-_BUILDS: dict = {}
-_ARG_NAMES: dict = {}  # a build's parameters in ABI order
+def in_proj(c1, bid, ctas, ahead):
+    """in_proj's row groups on the CTAs without a KDA task of K1's own placement (``ahead`` < 0), or every
+    group on the CTAs past the seam's, two each, the first group and ``ahead`` chunks of the second read at once."""
+    if ahead < 0:
+        _in_proj_own(c1, bid)
+        return
+    rg0 = 2 * (bid - ctas)
+    holds = (bid >= ctas) & (rg0 < kda.GEMV_TASKS)
+    accs = _in_proj_ahead(c1, bid, rg0, holds, ahead)
+    c1["one"], c1["put_after"] = 0, (holds, rg0, accs)
 
 
-def build(key: KdaLayerBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
-    assert supported(key.k1, key.k2), key
+@flyc.jit
+def _in_proj_own(c1, bid):
+    rg0 = KDA_TASKS + 2 * (bid - KDA_TASKS)
+    if (bid >= KDA_TASKS) & (rg0 < kda.GEMV_TASKS):
+        kda.gemv_two(c1, rg0)
+
+
+@flyc.jit
+def _in_proj_ahead(c1, bid, rg0, holds, ahead):
+    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+    if holds:
+        accs = kda.gemv_ahead(c1, rg0, ahead)
+    if holds & (bid >= KDA_TASKS):
+        kda.gemv_put(c1, rg0, accs)
+    return accs
+
+
+@flyc.jit
+def k2_half(c, f, w_sd2):
+    """K2 from o_proj to the up stage, whose FINAL partials the caller reduces or leaves."""
+    if c["bid"] >= O0:
+        stage_oproj(c, c["bid"])
+    stamp(c["tl_on"], c["tls"], c["tid"], 1)
+    k2_rest(c, f, w_sd2, f.seam)
+
+
+@flyc.jit
+def k2_rest(c, f, w_sd2, seam):
+    """``k2_half`` behind o_proj, with ``seam`` (its ``ctas`` and ``mlp``) in front of the MoE."""
+    tid, bid, s = c["tid"], c["bid"], f.s
+    on, tls, route, table_first = c["tl_on"], c["tls"], f.route, f.table_first
+    ctas, mlp = seam.ctas, seam.mlp  # read before the traced branches
+    eb = bid - k2.E0
+    lb = eb - k2b.R_TASKS
+    if (bid >= k2.E0) & (eb < k2b.R_TASKS):
+        rops = k2b.early_loads(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS)
+        k2b.early_compute(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS, rops)
+    if (lb >= 0) & (lb < k2b.L_TASKS):
+        lops = k2b.early_loads(c, 3, lb // k2b.LQ_PARTS, lb % k2b.LQ_PARTS)
+        k2b.early_compute(c, 3, lb // k2b.LQ_PARTS, lb % k2b.LQ_PARTS, lops)
+    gi = bid - NA
+    if (gi >= 0) & (gi < k2b.G_TASKS):
+        k2b.early_compute(c, 2, gi, 0, k2b.early_loads(c, 2, gi, 0))
+    if bid < ctas:
+        mlp(c, bid)
+        if bid < s:
+            route(c, bid)
+        stamp(on, tls, tid, 10)
+        if (bid >= k2.H0) & (bid < k2.H0 + s):
+            k2b.stage_h_ordered(c, bid - k2.H0)
+    if bid >= NA:
+        stamp(on, tls, tid, 2)
+    if const_expr(not table_first):
+        k2b.load_latq(c)
+        stamp(on, tls, tid, 12)
+    nu = k2b.load_route2(c)
+    stamp(on, tls, tid, 11)
+    total = nu * k2b.UG_GROUPS
+    last = total - 1
+    task = BLOCKS - 1 - bid
+    ops = k2b.ug_loads(c, fx.min(task, last), task < total)
+    if const_expr(table_first):
+        k2b.load_latq(c)
+        stamp(on, tls, tid, 12)
+    while task + BLOCKS < total:
+        ops_b = k2b.ug_loads(c, task + BLOCKS)
+        k2b.stage_ug(c, task, ops)
+        rocdl.sched_barrier(0)
+        nxt = task + 2 * BLOCKS
+        ops = k2b.ug_loads(c, fx.min(nxt, last), nxt < total)
+        k2b.stage_ug(c, task + BLOCKS, ops_b)
+        rocdl.sched_barrier(0)
+        task = nxt
+    if task < total:
+        k2b.stage_ug(c, task, ops)
+    stamp(on, tls, tid, 3)
+    if bid < k2b.DOWN_TASKS:
+        dops = k2b.down_win_loads(c, bid, nu)
+        k2b.load_inter(c)
+        stamp(on, tls, tid, 15)
+        k2b.stage_down_win(c, bid, nu, dops)
+        stamp(on, tls, tid, 16)
+    k2b.run_sdown_first(c, bid, w_sd2)
+    k2b.run_sdown_rest(c, bid, w_sd2)
+    stamp(on, tls, tid, 4)
+    if (bid >= k2b.LN0) & (bid < k2b.LN0 + k2b.LN_TASKS):
+        k2b.stage_lnorm(c, bid - k2b.LN0)
+    stamp(on, tls, tid, 5)
+    if bid < k2b.UP_TASKS:
+        k2b.stage_up(c, bid)
+    stamp(on, tls, tid, 6)
+
+
+def frame(key: KdaLayerBuild, defer=False, seam=None):
+    """What a launch of these two builds needs at build time: the sizes, the LDS types and the
+    stages' contexts. ``defer``: K1's seam may take the previous layer's FINAL partials."""
     k1, kk = key.k1, key.k2
-    s, L = k1.tokens, k1.qlen
+    s, L, seam = k1.tokens, k1.qlen, seam or k2.seam_of(kk.opt)
+    front = k2.seam_of(0) if key.mlp_seam_only else seam  # K1's
     ns1, ns2 = k1.nblocks + 1, kk.nblocks + 1
     lay1, lay2 = scratch_layout(), k2.scratch_layout(kk)
     play, half = k2.peer_layout(s), k2.peer_bytes(s) // 2
@@ -221,6 +328,7 @@ def build(key: KdaLayerBuild):
     @fx.struct
     class Attn1Lds:
         vals: fx.Array[fx.Float32, s * ns1 * COLS, 16]
+        dl: fx.Array[fx.Float32, s * COLS if defer else 1, 16]
 
     @fx.struct
     class GemvLds:
@@ -276,18 +384,6 @@ def build(key: KdaLayerBuild):
         down: DownLds
         parts: PartsLds
 
-    keyed = key_tuple(key, SOURCES)
-    name = (
-        f"k3_mono_kda_layer_s{s}_nb{k1.nblocks}_x{int(kk.reset)}_t{int(timeline)}"
-        f"_w{k1.wfmt}"
-        + ("_b1" if k1.state_bf16 else "")
-        + ("_sf" if k1.split_fab else "")
-        + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
-        + ("_xd" if key.x_direct else "")
-    )
-    route = stage_route8 if kk.opt & k2.OPT_ROUTE8 else k2b.stage_route
-    table_first = bool(kk.opt & k2.OPT_TABLE_FIRST)
-
     def k1_context(a, lds, st, scratch, mb, put_core, tid, bid):
         """The names ``attention.kda``'s stages read (its ``build``'s dict)."""
         al, gl, kl = st.attn1.peek(), st.gemv.peek(), st.kda.peek()
@@ -300,7 +396,8 @@ def build(key: KdaLayerBuild):
             "ring": True, "init_committed": False, "wfmt": k1.wfmt,
             "state_bf16": k1.state_bf16, "split_fab": k1.split_fab,
             "gate_local": False, "put": mb.put, "poll": mb.poll, "put_core": put_core,
-            "order": True, "x_direct": key.x_direct,
+            "order": True, "x_direct": key.x_direct, "x_flags": front.flags, "bank_dev": key.bank_diag == 2,
+            "drain": key.drain,
             "red": lds.red.ptr, "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "gacc": gl.gacc.ptr, "fa": kl.pin.ptr, "nrm": kl.nrm.ptr, "gl": kl.gl.ptr,
             "qkl": kl.qkl.ptr, "decay": kl.decay.ptr, "vloc": kl.vloc.ptr,
@@ -340,7 +437,7 @@ def build(key: KdaLayerBuild):
                 "route": rl.route.ptr, "flag": rl.flag.ptr,
                 "expert": rl.expert.ptr, "kof": rl.kof.ptr,
             },
-            "xbuf": scratch + fx.Int64(lay2["xrow"][0]), "xflags": NA,
+            "xbuf": scratch + fx.Int64(lay2["xrow"][0]), "xflags": seam.flags,
             "tl_on": timeline, "tl_k2": timeline, "tl_fine": False, "sc_nt": True,
             "down_sc": True, "down_tail": True, "down_win": True, "tls": lds.tls.ptr,
             "ln": scratch + fx.Int64(lay2["ln"][0]),
@@ -349,7 +446,8 @@ def build(key: KdaLayerBuild):
             "batch": True, "lmsq_w1": True, "o_dead": True, "sent_ar": True,
             "sent_latr": True, "sent_final": True,
             "xt": sreg(scratch, k2.tag_offset(), "xt"),
-            "core": sreg(scratch, lay1["core"][0], "core"),
+            "core": sreg(scratch, lay1["core"][0], "core"), "settle": bool(kk.opt & k2.OPT_SETTLE),
+            "ar_rows": bool(kk.opt & k2.OPT_AR_ROWS), "bank_dev": key.bank_diag == 2,
         }  # fmt: skip
         lpar = fx.Int64(layer % 2) * k2.sent_half_bytes()
         for region, (roff, _) in k2.sent_layout().items():
@@ -363,6 +461,48 @@ def build(key: KdaLayerBuild):
             c[region] = sreg(scratch, lay2[region][0], region)
         return c
 
+    return SimpleNamespace(
+        s=s, lay1=lay1, lay2=lay2, half=half, timeline=timeline,
+        Smem=Smem, RouteLds=RouteLds, StageLds=StageLds,
+        k1_context=k1_context, k2_context=k2_context, seam=seam, front=front,
+        route=stage_route8 if kk.opt & k2.OPT_ROUTE8 else k2b.stage_route,
+        table_first=bool(kk.opt & k2.OPT_TABLE_FIRST),
+    )  # fmt: skip
+
+
+_BUILDS: dict = {}
+_ARG_NAMES: dict = {}  # a build's parameters in ABI order
+
+
+def build(key: KdaLayerBuild):
+    if key in _BUILDS:
+        return _BUILDS[key]
+    assert supported(key.k1, key.k2), key
+    assert not key.drain or key.k2.timeline, "drain is a stamped build's"
+    # a bank-writing layer's K1 seam stores the row its own thread reads back at the MLP seam; the two seams divide
+    # the row over CTAs differently, and across XCDs the plain store and load are not coherent
+    assert not key.mlp_seam_only or key.k1.write_idx < 0 or key.bank_diag, "one seam type in a bank-writing layer"
+    k1, kk = key.k1, key.k2
+    f = frame(key)
+    s, timeline = f.s, f.timeline
+    lay1 = f.lay1
+    Smem, RouteLds, StageLds = f.Smem, f.RouteLds, f.StageLds
+    k1_context, k2_context = f.k1_context, f.k2_context
+    ctas, attention = f.front.ctas, f.front.attention
+    keyed = key_tuple(key, SOURCES)
+    name = (
+        f"k3_mono_kda_layer_s{s}_nb{k1.nblocks}_x{int(kk.reset)}_t{int(timeline)}"
+        f"_w{k1.wfmt}"
+        + ("_b1" if k1.state_bf16 else "")
+        + ("_sf" if k1.split_fab else "")
+        + (f"_o{kk.opt}" if kk.opt != k2.K2_OPT else "")
+        + ("_xd" if key.x_direct else "")
+        + (f"_a{key.ahead}" if key.ahead >= 0 else "")
+        + ("_drain" if key.drain else "")
+        + ("_mlpseam" if key.mlp_seam_only else "")
+        + ("_twin" if key.twin else "")
+        + (f"_bank{key.bank_diag}" if key.bank_diag else "")
+    )
     def body(
         epoch: Int64, prefix_in: Int64, blocks: Int64, scratch: Int64, peers: Int64,
         k_ares_nw: Int64, k_ares_qk: Int64, k_in_nw: Int64, w_in: Int64, w_fb: Int64,
@@ -422,18 +562,12 @@ def build(key: KdaLayerBuild):
                 lambda t, task, e, ys: mb2.put_bf(core, core_elem(t, task, e), ys),
                 tid, bid,
             )  # fmt: skip
-            if bid < NA:
-                sld1 = slice_loads(c1, bid)
-                stage_slice(c1, bid, sld1)
-                stamp(on, c1["tls"], tid, 1)
-                if bid < s:
-                    stage_gate(c1, bid)
-                stamp(on, c1["tls"], tid, 2)
-                stage_mix(c1, bid, sld1)
-                stamp(on, c1["tls"], tid, 3)
-            rg0 = KDA_TASKS + 2 * (bid - KDA_TASKS)
-            if (bid >= KDA_TASKS) & (rg0 < kda.GEMV_TASKS):
-                kda.gemv_two(c1, rg0)
+            if bid < ctas:
+                attention(c1, bid)
+            if const_expr(key.twin):  # noqa: SIM102 (traced: `and` does not combine traced values)
+                if bid < 0:
+                    kda.gemv_two(c1, 0)
+            in_proj(c1, bid, ctas, key.ahead)
             kda.kda_tasks(c1, on, c1["tls"])
             # ---------------------------------------------------- K2
             a = ka(
@@ -444,89 +578,14 @@ def build(key: KdaLayerBuild):
             bases = [sload64(a.peers + fx.Int64(8 * p)) for p in range(TP)]
             a2 = {**vars(a), "x_dbg": 0}
             par = uniform(ld_i32(epoch, 0)) % 2
+            if const_expr(kk.opt & k2.OPT_QUARTERS):
+                # K2's lane math apart from K1's: shared, LLVM keeps it in registers under in_proj (a spill)
+                tid = fresh(tid) & (THREADS - 1)
             c = k2_context(
                 a2, lds, rl, st, a.scratch, own, bases, par, layer, mb2, rank, tid, bid
             )  # fmt: skip
             w_sd2 = a.w_sd
-            if bid >= O0:
-                stage_oproj(c, bid)
-            stamp(on, tls, tid, 1)
-            eb = bid - k2.E0
-            lb = eb - k2b.R_TASKS
-            if (bid >= k2.E0) & (eb < k2b.R_TASKS):
-                rops = k2b.early_loads(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS)
-                k2b.early_compute(c, 0, eb // k2b.R_PARTS, eb % k2b.R_PARTS, rops)
-            if (lb >= 0) & (lb < k2b.L_TASKS):
-                lops = k2b.early_loads(c, 3, lb // k2b.LQ_PARTS, lb % k2b.LQ_PARTS)
-                k2b.early_compute(c, 3, lb // k2b.LQ_PARTS, lb % k2b.LQ_PARTS, lops)
-            gi = bid - NA
-            if (gi >= 0) & (gi < k2b.G_TASKS):
-                k2b.early_compute(c, 2, gi, 0, k2b.early_loads(c, 2, gi, 0))
-            if bid < NA:
-                stamp(on, tls, tid, 27)
-                sld2 = slice_loads_split(c, bid)
-                # the reduce is microseconds away: the block sources' partials go out first
-                stage_slice_blocks(c, bid, sld2)
-                gpu.barrier()
-                k2a.stage_reduce_half(c, bid)
-                gpu.barrier()
-                stamp(on, tls, tid, 1)
-                stage_slice_prefix(c, bid, sld2)
-                stamp(on, tls, tid, 2)
-                if bid < s:
-                    stage_gate(c, bid)
-                stamp(on, tls, tid, 8)
-                stage_mix(c, bid, sld2)
-                k2a.rearm_ar(c, bid)
-                gpu.barrier()
-                stamp(on, tls, tid, 9)
-                stamp(on, tls, tid, 13)
-                if bid < s:
-                    route(c, bid)
-                stamp(on, tls, tid, 10)
-                if (bid >= k2.H0) & (bid < k2.H0 + s):
-                    k2b.stage_h_ordered(c, bid - k2.H0)
-            if bid >= NA:
-                stamp(on, tls, tid, 2)
-            if const_expr(not table_first):
-                k2b.load_latq(c)
-                stamp(on, tls, tid, 12)
-            nu = k2b.load_route2(c)
-            stamp(on, tls, tid, 11)
-            total = nu * k2b.UG_GROUPS
-            last = total - 1
-            task = BLOCKS - 1 - bid
-            ops = k2b.ug_loads(c, fx.min(task, last), task < total)
-            if const_expr(table_first):
-                k2b.load_latq(c)
-                stamp(on, tls, tid, 12)
-            while task + BLOCKS < total:
-                ops_b = k2b.ug_loads(c, task + BLOCKS)
-                k2b.stage_ug(c, task, ops)
-                rocdl.sched_barrier(0)
-                nxt = task + 2 * BLOCKS
-                ops = k2b.ug_loads(c, fx.min(nxt, last), nxt < total)
-                k2b.stage_ug(c, task + BLOCKS, ops_b)
-                rocdl.sched_barrier(0)
-                task = nxt
-            if task < total:
-                k2b.stage_ug(c, task, ops)
-            stamp(on, tls, tid, 3)
-            if bid < k2b.DOWN_TASKS:
-                dops = k2b.down_win_loads(c, bid, nu)
-                k2b.load_inter(c)
-                stamp(on, tls, tid, 15)
-                k2b.stage_down_win(c, bid, nu, dops)
-                stamp(on, tls, tid, 16)
-            k2b.run_sdown_first(c, bid, w_sd2)
-            k2b.run_sdown_rest(c, bid, w_sd2)
-            stamp(on, tls, tid, 4)
-            if (bid >= k2b.LN0) & (bid < k2b.LN0 + k2b.LN_TASKS):
-                k2b.stage_lnorm(c, bid - k2b.LN0)
-            stamp(on, tls, tid, 5)
-            if bid < k2b.UP_TASKS:
-                k2b.stage_up(c, bid)
-            stamp(on, tls, tid, 6)
+            k2_half(c, f, w_sd2)
             if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
                 k2b.stage_reduce(c, bid - k2b.RED0)
             stamp(on, tls, tid, 7)

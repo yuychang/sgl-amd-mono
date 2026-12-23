@@ -159,3 +159,23 @@ def test_the_direct_x_load_is_a_build_of_its_own_and_off_by_default():
     assert not spec.KDA_X_DIRECT and not stock.x_direct and direct.x_direct
     assert msgspec.structs.replace(direct, x_direct=False) == stock
     assert host.key_of(None, kk, True) is None
+
+
+@pytest.mark.parametrize("on, rows, write, seam", [(True, 8, False, True), (True, 8, True, False), (True, 6, False, False), (False, 8, False, False)])
+def test_the_mlp_seam_switch_takes_the_8_row_layers_that_write_no_bank_row(monkeypatch, on, rows, write, seam):
+    from sgl_amd_mono.kimi_k3 import spec
+    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host as host
+
+    monkeypatch.setattr(spec, "MLP_SEAM", on)
+    monkeypatch.setattr(spec, "K2_OPT", str(k2.K2_OPT | k2.OPT_ROUTE8 | k2.OPT_TABLE_FIRST))
+    opt = spec._k2_opt(SimpleNamespace(is_block_write_layer=write), rows)
+    assert bool(opt & k2.OPT_QUARTERS) == seam and opt & ~k2.OPT_QUARTERS == int(spec.K2_OPT)
+    k1, kk = _keys(write=write, rows=rows)
+    fused = host.key_of(SimpleNamespace(key=k1), msgspec.structs.replace(kk, opt=opt), True)
+    assert fused is not None and fused.mlp_seam_only == seam and fused.x_direct
+
+
+def test_the_mlp_seam_is_off_by_default():
+    from sgl_amd_mono.kimi_k3 import spec
+
+    assert not spec.MLP_SEAM and not k2.K2_OPT & k2.OPT_SEAMS
