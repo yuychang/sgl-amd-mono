@@ -34,7 +34,7 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
-from sgl_amd_mono.common.sync import sreg
+from sgl_amd_mono.common.sync import Agrees, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import attnres_row, red_words, scalars
@@ -141,7 +141,9 @@ def _rs_piece(
     ldo = ldo or sl
     ldi = ldi or sl
     if tid < TP:
-        c["poll"]([(c["fl_own"], tid * BLOCKS + piece, 1)])
+        c["poll"](
+            [(c["fl_own"], tid * BLOCKS + piece, 1)], wave_agrees=Agrees.OWN_ADDRESS
+        )
     gpu.barrier()
     if first:
         stamp(tl_on, tls, tid, 3)
@@ -235,7 +237,7 @@ def _seam_row(
     (this rank, row) is flagged on every rank."""
     tid = c["tid"]
     if tid < ct:
-        c["poll"]([(pdone, (row // rb) * ct + tid, 1)])
+        c["poll"]([(pdone, (row // rb) * ct + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     if first:
         stamp(tl_on, tls, tid, 5)
@@ -288,7 +290,10 @@ def _front_wait(c, m0, bm, m, j0, nown, tl_on, tls, first):
     """Wait for the (row, owner) flags of rows m0 .. m0 + bm and owners j0 .. j0 + nown."""
     rows = fx.min(m0 + bm, m) - m0
     for i in range(c["tid"], rows * nown, THREADS):
-        c["poll"]([(c["agf_own"], (j0 + i % nown) * m + m0 + i // nown, 1)])
+        c["poll"](
+            [(c["agf_own"], (j0 + i % nown) * m + m0 + i // nown, 1)],
+            wave_agrees=Agrees.OWN_ADDRESS,
+        )
     gpu.barrier()
     if first:
         stamp(tl_on, tls, c["tid"], 8)

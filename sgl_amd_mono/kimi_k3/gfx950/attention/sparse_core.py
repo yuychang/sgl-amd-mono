@@ -49,6 +49,7 @@ from sgl_amd_mono.common.ops import (
     xshfl,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
+from sgl_amd_mono.common.sync import Agrees
 from sgl_amd_mono.kimi_k3.gfx950.attention.index_split import (
     NO_POS,
     _gload4,
@@ -164,7 +165,7 @@ def _slot_handed(c, key, tag):
     through the request's page table; the slots also go to ``args["slots_out"]``."""
     a, lane = c["args"], c["lane"]
     at = c["row"] * THREADS + c["split"] * (KEYS // 4) + key // 4
-    w = _poll_quads(c["positions"], [at], tag, CM_DEV)
+    w = _poll_quads(c["positions"], [at], tag, CM_DEV, wave_agrees=Agrees.OWN_ADDRESS)
     U = fx.Uint32
     four = [
         w[0],
@@ -366,7 +367,8 @@ def stage_merge(c, tag):
     at = fx.min(lane, 47)
     q, col, s0 = at // 16, at % 16, wave * SPW
     w = _poll_quads(
-        c["part"], [part_quad(b, s0 + i, col, q) for i in range(SPW)], tag, CM_DEV
+        c["part"], [part_quad(b, s0 + i, col, q) for i in range(SPW)], tag, CM_DEV,
+        wave_agrees=Agrees.OWN_ADDRESS,
     )
     _mark(c, 6)
     # the last quad's third word: the lse of head col % 4
@@ -448,7 +450,7 @@ def stage_absorb(c, tag):
     gate = ld_i32(a["gate"] + fx.Int64(r) * a["gate_row"], out_word)
 
     es = [tid + THREADS * i for i in range(2)]
-    w = _poll_quads(c["x"], [x_quad(head, 0, 0, e) for e in es], tag, CM_DEV)
+    w = _poll_quads(c["x"], [x_quad(head, 0, 0, e) for e in es], tag, CM_DEV, wave_agrees=Agrees.OWN_ADDRESS)
     _mark(c, 8)
     for i in range_constexpr(2):
         # quad (row, 64 columns, 4 columns)

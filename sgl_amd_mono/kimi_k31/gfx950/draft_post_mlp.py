@@ -33,7 +33,7 @@ from sgl_amd_mono.common.ops import (
     wave_sum,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import sreg
+from sgl_amd_mono.common.sync import Agrees, sreg
 from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
@@ -198,7 +198,9 @@ def _rs_add_piece(c, piece, m, rb, bn, res_in, res_stride, res_out, pdone, res_c
     q8 = bn // 8
     ct = SL // bn
     if tid < TP:
-        c["poll"]([(c["fl_own"], tid * BLOCKS + piece, 1)])
+        c["poll"](
+            [(c["fl_own"], tid * BLOCKS + piece, 1)], wave_agrees=Agrees.OWN_ADDRESS
+        )
     gpu.barrier()
     band, cj = piece // ct, piece % ct
     r_res, r_out, r_rs = rsrc(res_in), rsrc(res_out), rsrc(c["rs_own"].value)
@@ -258,7 +260,7 @@ def _rmsnorm_ag_row(c, row, m, rb, ct, res_slice, w_norm, eps, pdone, red):
     lane, wave = tid % 64, tid // 64
     rank = c["rank"]
     if tid < ct:
-        c["poll"]([(pdone, (row // rb) * ct + tid, 1)])
+        c["poll"]([(pdone, (row // rb) * ct + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
 
     q8 = SL // 8  # 112
@@ -290,7 +292,10 @@ def _rmsnorm_ag_row(c, row, m, rb, ct, res_slice, w_norm, eps, pdone, red):
             mine = mine + fx.ptr_load(red + w)
         for p in range_constexpr(TP):
             c["put"](c["xs_of"](p), rank * m + row, mine)
-        got = c["poll"]([(c["xs_own"], src * m + row, 1) for src in range(TP)])
+        got = c["poll"](
+            [(c["xs_own"], src * m + row, 1) for src in range(TP)],
+            wave_agrees=Agrees.ONE_LANE,
+        )
         total = got[0][0].bitcast(fx.Float32)
         for src in range_constexpr(1, TP):
             total = total + got[src][0].bitcast(fx.Float32)
@@ -338,7 +343,9 @@ def _silu_mul_band(c, task, m, rb_s, bm_gu, ks_gu, gu_part, gu_done, act, act_do
     if tid < 2 * ks_gu:
         tile_id = (tid < ks_gu).select(g_tile, u_tile)
         sk_id = tid % ks_gu
-        c["poll"]([(gu_done, tile_id * ks_gu + sk_id, 1)])
+        c["poll"](
+            [(gu_done, tile_id * ks_gu + sk_id, 1)], wave_agrees=Agrees.OWN_ADDRESS
+        )
     gpu.barrier()
 
     r_gu = rsrc(gu_part)
@@ -642,7 +649,14 @@ def build_draft_post_mlp(
                 j0 = (sk * kt_gu) // SL
                 for i in range(tid, rows * nown_gu, THREADS):
                     c1["poll"](
-                        [(c1["agf_own"], (j0 + i % nown_gu) * m + m0 + i // nown_gu, 1)]
+                        [
+                            (
+                                c1["agf_own"],
+                                (j0 + i % nown_gu) * m + m0 + i // nown_gu,
+                                1,
+                            )
+                        ],
+                        wave_agrees=Agrees.OWN_ADDRESS,
                     )
                 gpu.barrier()
                 mma_tile(
@@ -708,7 +722,10 @@ def build_draft_post_mlp(
                 if tid < nwait:
                     b_idx = band_lo + tid // nni
                     ni_idx = ni_lo + tid % nni
-                    c1["poll"]([(act_done, b_idx * SILU_TILES_N + ni_idx, 1)])
+                    c1["poll"](
+                        [(act_done, b_idx * SILU_TILES_N + ni_idx, 1)],
+                        wave_agrees=Agrees.OWN_ADDRESS,
+                    )
                 gpu.barrier()
                 mma_tile(
                     tid,
@@ -778,7 +795,10 @@ def build_draft_post_mlp(
             h_q8 = H // 8  # 896
             for row in range(bid, m, BLOCKS):
                 if tid < TP:
-                    c2["poll"]([(c2["agf_own"], tid * m + row, 1)])
+                    c2["poll"](
+                        [(c2["agf_own"], tid * m + row, 1)],
+                        wave_agrees=Agrees.OWN_ADDRESS,
+                    )
                 gpu.barrier()
                 for u in range(tid, h_q8, THREADS):
                     v = fx.Vector(

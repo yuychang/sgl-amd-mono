@@ -20,6 +20,7 @@ from sgl_amd_mono.common.ops import (
     CM_SYS,
     bf2_f32,
     bf16_pair,
+    fresh,
     rsrc,
     uniform,
     wait_vmem,
@@ -36,8 +37,35 @@ def _first_load(load_all, first):
     return load_all() if first is None else first
 
 
+class Agrees(Enum):
+    """Why a wait may go on for a whole wave once any of its lanes saw the current tag
+    (``wave_agrees``). There is no other reason: two lanes of a wave can load one address
+    in one instruction and get the word from before and after a store."""
+
+    ONE_LANE = "one lane is on"
+    OWN_ADDRESS = (
+        "the lanes load different addresses, so each leaves the loop for itself"
+    )
+
+
+def _each_lane(pending, wave_agrees):
+    """``pending`` decided for each lane, unless the call names its reason. LLVM takes a
+    load from one address to be alike in all lanes and then tests one bit for the wave;
+    the opaque move leaves the test in a VGPR."""
+    if wave_agrees is not None:
+        assert isinstance(wave_agrees, Agrees), wave_agrees
+        return pending
+    return lambda v: fresh(pending(v).select(fx.Int32(1), fx.Int32(0))) != 0
+
+
+def _spin(load_all, pending, guarded=True, first=None, wave_agrees=None):
+    """``_wait`` until ``pending`` clears, for each lane: a lane goes on with the words that
+    it saw itself. ``wave_agrees``: the reason (``Agrees``) why the wave may decide."""
+    return _wait(load_all, _each_lane(pending, wave_agrees), guarded, first)
+
+
 @flyc.jit
-def _spin(load_all, pending, guarded=True, first=None):
+def _wait(load_all, pending, guarded=True, first=None):
     """Re-issue ``load_all`` until ``pending`` clears (``first``: the first load's
     words, issued already).
 
@@ -108,16 +136,21 @@ def _spin(load_all, pending, guarded=True, first=None):
     return v
 
 
+def _spin_masked(load, pending, gap, first=None, wave_agrees=None):
+    """``_wait_masked`` for each lane, as ``_spin``."""
+    return _wait_masked(load, _each_lane(pending, wave_agrees), gap, first)
+
+
 @flyc.jit
-def _spin_masked(load, pending, gap, first=None):
-    """``_spin`` whose re-polls load only what is still pending: ``load(v)`` re-loads
+def _wait_masked(load, pending, gap, first=None):
+    """``_wait`` whose re-polls load only what is still pending: ``load(v)`` re-loads
     the specs of ``v`` not yet current (``load(None)``: every spec; ``first``: its
-    words, issued already). The wait a guard bounds as ``_spin``'s stopping branch
+    words, issued already). The wait a guard bounds as ``_wait``'s stopping branch
     does; a fault-injection site or an unguarded wait re-polls every spec as
-    ``_spin`` does."""
+    ``_wait`` does."""
     g = guard.current()
     if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
-        return _spin(lambda: load(None), pending, first=first)
+        return _wait(lambda: load(None), pending, first=first)
     site = g.next_site()
     scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
     stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
@@ -210,16 +243,19 @@ class Mailbox:
             cache_modifier=_SCOPE_CM[a.space],
         )
 
-    def poll(self, specs, batch=POLL_MAX):
-        """Poll the pairs in ``specs`` (one space) until every tag is current; return the value words."""
+    def poll(self, specs, batch=POLL_MAX, wave_agrees=None):
+        """Poll the pairs in ``specs`` (one space) until every tag is current; return the value words.
+        ``wave_agrees``: ``_spin``'s."""
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
-            return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
+            return self.poll(specs[:batch], batch, wave_agrees) + self.poll(
+                specs[batch:], batch, wave_agrees
+            )
         load_all, pending, unpack = self._batch(specs)
-        return unpack(_spin(load_all, pending))
+        return unpack(_spin(load_all, pending, wave_agrees=wave_agrees))
 
-    def poll_masked(self, specs, gap=1, limit=POLL_MAX):
+    def poll_masked(self, specs, gap=1, limit=POLL_MAX, wave_agrees=None):
         """``poll(specs)`` (one batch) whose re-polls skip the specs already current:
         their loads read past the buffer (no traffic), so a wait on many producers
         re-reads only the late ones' words instead of every word every round (a wide
@@ -269,7 +305,7 @@ class Mailbox:
                 e += 2 * n
             return fx.Vector.from_elements(words, fx.Int32)
 
-        return unpack(_spin_masked(load, pending, gap))
+        return unpack(_spin_masked(load, pending, gap, wave_agrees=wave_agrees))
 
     def poll_issue(self, specs):
         """Issue the first loads of ``poll(specs)`` (at most ``POLL_MAX``) now, ahead of
@@ -278,10 +314,10 @@ class Mailbox:
         assert 0 < len(specs) <= POLL_MAX, len(specs)
         return self._batch(specs)[0]()
 
-    def poll_wait(self, specs, first):
+    def poll_wait(self, specs, first, wave_agrees=None):
         """``poll(specs)`` from the words ``poll_issue(specs)`` returned."""
         load_all, pending, unpack = self._batch(specs)
-        return unpack(_spin(load_all, pending, first=first))
+        return unpack(_spin(load_all, pending, first=first, wave_agrees=wave_agrees))
 
     def _batch(self, specs):
         spaces = {a.space for a, _, _ in specs}
@@ -353,7 +389,7 @@ def put_sent(a, i, word):
     bo.buffer_store(fx.Int32(word), rsrc(a.value), i, cache_modifier=_SCOPE_CM[a.space])
 
 
-def poll_sent(a, idxs, lives=None, rearm=True):
+def poll_sent(a, idxs, lives=None, rearm=True, wave_agrees=None):
     """Words ``idxs`` of this rank's sentinel region ``a`` once none is SENT,
     re-armed unless ``rearm`` is off (the caller's ``rearm_sent`` then). A dead
     index (``lives``) is neither waited for nor re-armed. A read consumes the
@@ -387,7 +423,7 @@ def poll_sent(a, idxs, lives=None, rearm=True):
             bad = b if bad is None else bad | b
         return bad
 
-    v = _spin(load_all, pending)
+    v = _spin(load_all, pending, wave_agrees=wave_agrees)
     if const_expr(rearm):
         rearm_sent(a, idxs, lives)
     return [v[e] for e in range(len(idxs))]
@@ -426,11 +462,14 @@ def sent_item(idx, s):
     return r // 8, g * 8 + r % 8
 
 
-def sent_sum(own, col, t, s, width, tp, rearm=True):
+def sent_sum(own, col, t, s, width, tp, rearm=True, wave_agrees=None):
     """The ``tp`` ranks' words of (col pair, t) in sentinel region ``own``,
     summed in fp32 in rank order (as ``ops.sum_partials``)."""
     ws = poll_sent(
-        own, [sent_ix(src, col, t, s, width) for src in range(tp)], rearm=rearm
+        own,
+        [sent_ix(src, col, t, s, width) for src in range(tp)],
+        rearm=rearm,
+        wave_agrees=wave_agrees,
     )
     acc0, acc1 = bf2_f32(ws[0])
     for src in range_constexpr(1, tp):
