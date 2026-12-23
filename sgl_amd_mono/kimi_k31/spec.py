@@ -17,6 +17,8 @@ attention hands o_proj the same TP-local 12-head core as without it.
 
 from __future__ import annotations
 
+import os
+
 import msgspec
 
 try:
@@ -27,6 +29,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 
+# SGLANG_AMD_MONO_K31_DCP8=topk,tail: at DCP8, these launches of gfx950/dcp8 in place of SGLang's. Off until served.
+DCP8 = tuple(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_DCP8", "").split(",")))
+
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
         "Feature",
@@ -35,6 +40,11 @@ SGLANG_READS = {
     ),
     "srt/environ.py": ("envs", "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"),
     "srt/models/kimi_k3.py": ("KimiK31ForConditionalGeneration",),
+    "srt/runtime_context.py": ("get_parallel", '"attn_dcp_size"'),
+    "srt/distributed/parallel_state.py": ('"dcp_group"', "cpu_group", "rank_in_group"),
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
+        "dcp_comm_backend",
+    ),
 }
 
 
@@ -107,7 +117,39 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
-    return k3._build(model, hf_config, ctx, use_wide=True)
+    built = k3._build(model, hf_config, ctx, use_wide=True)
+    if DCP8:
+        _install_dcp8(model, built.runner, ctx.widths)
+    return built
+
+
+def _install_dcp8(model, runner, widths) -> None:
+    """The DCP8 launches on every DSA layer, whichever backbone runs the step. They were asked for by name, so a
+    setup they do not serve fails the start."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
+
+    parallel = get_parallel()
+    attentions = [
+        layer.self_attn
+        for layer in k3._backbone(model).layers
+        if not k1_mod._is_kda_layer(layer)
+    ]
+    unknown = set(DCP8) - {"topk", "tail"}
+    why = f"no launch {sorted(unknown)}" if unknown else None
+    why = why or host.refusal(
+        attentions,
+        dcp_size=parallel.attn_dcp_size,
+        dcp_comm_backend=parallel.dcp_comm_backend,
+    )
+    if why is not None:
+        raise RuntimeError(f"SGLANG_AMD_MONO_K31_DCP8: {why}")
+    group = parallel.dcp_group
+    host.build(
+        DCP8, group.cpu_group, group.rank_in_group, runner.device, max(widths)
+    ).install(attentions)
 
 
 SPEC = msgspec.structs.replace(
