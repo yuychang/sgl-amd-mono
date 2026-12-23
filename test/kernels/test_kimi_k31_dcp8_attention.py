@@ -42,11 +42,12 @@ def _kv(gen) -> torch.Tensor:
     return kv
 
 
-def _query(rows: int, gen, every_number: bool) -> torch.Tensor:
-    """[rows, 96, 512] bf16, heads first in memory as past 24 rows; ``every_number``: any finite bf16 magnitude."""
+def _query(rows: int, gen, wide: bool) -> torch.Tensor:
+    """[rows, 96, 512] bf16, heads first in memory as past 24 rows; ``wide``: any number up to 2^60, whose scores are
+    finite, zeros and the smallest among them."""
     shape = (96, rows, 512)
-    if every_number:
-        q = torch.randint(0, 0x7F80, shape, dtype=torch.int32, device="cuda", generator=gen)
+    if wide:
+        q = torch.randint(0, 0x5D80, shape, dtype=torch.int32, device="cuda", generator=gen)
         q |= torch.randint(0, 2, shape, dtype=torch.int32, device="cuda", generator=gen) << 15
         return q.to(torch.int16).view(BF).transpose(0, 1)
     sharp = torch.tensor([1.0, 8.0, 32.0], device="cuda").repeat(32)[:, None, None]
