@@ -73,6 +73,16 @@ def test_every_width_shares_one_buffer_and_the_counters_lie_behind_it():
 
 
 @pytest.mark.parametrize("rows", ROWS)
+def test_a_refresh_rewrites_what_the_width_does_not_use_and_nothing_else(rows, monkeypatch):
+    """A slot left out keeps its old number until the numbers come round; one of the width's own is being polled."""
+    monkeypatch.setattr(sp.fx, "min", min)
+    key, own, end = sp.SparsePartialBuild(rows=rows), sp.part_bytes(rows) // 16, sp.COUNTS // 16
+    lanes = key.ctas * (WAVES - key.pollers) * 64
+    wrote = {sp.refresh_quad(mine, i, lanes, own) for mine in range(lanes) for i in range(sp.refresh_rounds(key))}
+    assert wrote == set(range(own, end)) and (rows < sp.MAX_ROWS or not wrote)
+
+
+@pytest.mark.parametrize("rows", ROWS)
 def test_a_share_takes_the_passes_the_docstring_says(rows):
     key = sp.SparsePartialBuild(rows=rows)
     assert -(-300 // key.pass_keys) == (1 if rows <= 24 else 2)

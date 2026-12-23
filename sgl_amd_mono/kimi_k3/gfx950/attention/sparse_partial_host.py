@@ -59,6 +59,8 @@ class SparsePartial:
         self.scratch = PeerBuffer(
             sp.scratch_bytes(), None, runner.rank, 1, runner.device
         )
+        # the only reset of the kernel's launch counters: a failed wait ends the process, and an aborted
+        # step leaves them equal, since a launch that was queued runs to its end
         self.scratch.bytes.zero_()
         self._declined, self._seen = False, set()
         for rows in self.keys:

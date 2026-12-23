@@ -28,6 +28,10 @@ A partial carries its launch's number. The launch counts for itself, a word a CT
 BLOCKS CTAs, those without a task too: so every width counts alike, and no caller has to advance anything
 (SGLang's own forwards run between the monokernels'). The word is uncached, so its load goes behind the KV
 rows' (a wave's loads come back in order), and a wave that polls nothing writes it back.
+
+The numbers come round after 2**32 launches (weeks of decoding), and a width that is seldom run could then
+meet a partial of its own with the number it waits for. So every REFRESH launches the waves that poll nothing
+also write that launch's number over the slots its width does not use: no number in PART gets older.
 """
 
 import struct
@@ -91,6 +95,8 @@ LN2 = 0.6931471805599453
 TINY = 1.0e-30
 TL_POINTS = 8  # start, slots in, rows in LDS, scores, softmax, partial out, partials in, end
 
+REFRESH = 1 << 24  # launches between two rewrites of all of PART: about two hours of one request's decoding
+
 assert KEYS == 64 and WAVES == 8 and THREADS == 512 and LAT == WAVES * 64
 
 _BUILDS: dict = {}
@@ -148,6 +154,18 @@ COUNTS = max(part_bytes(rows) for rows in range(1, MAX_ROWS + 1))  # the launch 
 def scratch_bytes() -> int:
     """PART at its widest, then a counter a CTA. One buffer for every width, zero before the first launch."""
     return COUNTS + BLOCKS * 4
+
+
+def refresh_rounds(key: SparsePartialBuild) -> int:
+    """Quads a lane of the waves that poll nothing writes for ``refresh_quad`` to cover what is left."""
+    left = COUNTS // 16 - part_bytes(key.rows) // 16
+    return -(-left // (key.ctas * (WAVES - key.pollers) * 64))
+
+
+def refresh_quad(lane_of_all, i, lanes, first):
+    """Quad ``i`` that lane ``lane_of_all`` of all ``lanes`` refreshes: the width's first unused one and on; past
+    the end of PART the last again."""
+    return fx.min(first + lane_of_all + lanes * i, COUNTS // 16 - 1)
 
 
 def part_quad(unit, run, q, lane, runs):
@@ -355,6 +373,18 @@ def stage_push(c, accs, tag):
 
 
 @flyc.jit
+def stage_refresh(c, tag):
+    """Every REFRESH launches: the tag over the slots of PART past this width's own, which nobody polls now."""
+    wave, pushers = c["wave"], WAVES - c["pollers"]
+    if wave >= c["pollers"]:
+        if (tag & (REFRESH - 1)) == 0:
+            for i in range_constexpr(c["refresh_rounds"]):
+                mine = (c["bid"] * pushers + wave - c["pollers"]) * 64 + c["lane"]
+                at = refresh_quad(mine, i, c["ctas"] * pushers * 64, c["own_quads"])
+                _put_quad(c["part"], at, [tag] * 3, tag, CM_DEV)
+
+
+@flyc.jit
 def stage_merge(c, tag):
     """Merge tasks bid + CTAs x (wave + pollers x round): each lane's 16 columns of its head, the runs' partials
     by their lse."""
@@ -413,6 +443,7 @@ def run(c):
         _lds_barrier()
     tag = uniform(count) + 1  # not where it is loaded: the wait would be there
     stage_push(c, accs, tag)
+    stage_refresh(c, tag)
     _mark(c, 5)
     stage_merge(c, tag)
     _mark(c, 7)
@@ -457,6 +488,7 @@ def build(key: SparsePartialBuild):
                 "tid": tid, "lane": tid % 64, "wave": tid // 64, "bid": bid, "row": bid % key.rows,
                 "run": rest % key.runs, "group": rest // key.runs, "runs": key.runs, "pass_keys": key.pass_keys,
                 "rows": key.rows, "tiles": key.tiles, "ctas": key.ctas, "pollers": key.pollers, "rounds": key.rounds,
+                "own_quads": part_bytes(key.rows) // 16, "refresh_rounds": refresh_rounds(key),
                 "on": on, "tls": tls, "qk_scale": qk_scale.bitcast(fx.Float32),
                 "part": scratch, "counter": scratch + fx.Int64(COUNTS), "q": lds.q.ptr, "kt": lds.kt.ptr, "red": lds.red.ptr, "p": lds.p.ptr,
                 "stat": lds.stat.ptr, "ok": lds.ok.ptr,
