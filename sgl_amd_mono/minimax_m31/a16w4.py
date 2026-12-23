@@ -13,10 +13,10 @@ lane's token (column ``l % 16``).
 """
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc
 
 STEP = 128  # K a lane group covers in one 16-byte weight load

@@ -25,10 +25,10 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import (
     bf2_f32,
     bf16_pair,

@@ -17,9 +17,9 @@ reads two rows' scales in one load.
 
 import flydsl.expr as fx
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT, fp8_to_bf16x8, rsrc
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import ROWS
 

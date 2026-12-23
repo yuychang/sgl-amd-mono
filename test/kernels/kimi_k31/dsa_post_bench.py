@@ -149,9 +149,8 @@ def arms(args, m, rank, dev, build, half, call_one, nl, outs):
 
 
 def run(args, m, rank, dev, cpu):
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
     from sgl_amd_mono.common import guard
+    from sgl_amd_mono.common.launch import _run_compiled
     from sgl_amd_mono.common.peer import PeerBuffer
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
     from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp

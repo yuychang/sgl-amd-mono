@@ -13,10 +13,10 @@ x   up to ``ONE_SHOT`` rows: the whole tile into LDS at once when it lands (one 
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT, fresh, mfma_bf16, rsrc, uniform, wait_vmem
 from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import _shuffle

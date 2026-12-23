@@ -121,22 +121,17 @@ def test_every_launcher_closes_over_the_sources_digest():
 def test_the_digest_follows_the_code_the_kernel_module_imports(tmp_path, monkeypatch):
     # FlyDSL's own key ignores modules outside the kernel's directory, so without
     # this a persistent cache would serve kernels traced against old helpers
-    plugin, aiter = tmp_path / "sgl_amd_mono", tmp_path / "kernels"
-    model = plugin / "model"
-    for d in (model, aiter):
-        d.mkdir(parents=True)
-    for package, root in (
-        (plugin, "sgl_amd_mono"),
-        (aiter, "aiter.ops.flydsl.kernels"),
-    ):
-        (package / "__init__.py").write_text("")
-        module = types.ModuleType(root)
-        module.__file__ = str(package / "__init__.py")
-        monkeypatch.setitem(sys.modules, root, module)
-    (model / "__init__.py").write_text("")
+    plugin = tmp_path / "sgl_amd_mono"
+    common, model = plugin / "common", plugin / "model"
+    for d in (plugin, common, model):
+        d.mkdir()
+        (d / "__init__.py").write_text("")
+    module = types.ModuleType("sgl_amd_mono")
+    module.__file__ = str(plugin / "__init__.py")
+    monkeypatch.setitem(sys.modules, "sgl_amd_mono", module)
     (model / "kernel.py").write_text(
-        "from aiter.ops.flydsl.kernels import buffer_ops as bo\n"
-        "from aiter.ops.flydsl.kernels.dpp import shuffle\n"
+        "from sgl_amd_mono.common import buffer_ops as bo\n"
+        "from sgl_amd_mono.common.ops import shuffle\n"
         "import sgl_amd_mono.model.layout\n"
         "def build():\n"
         "    from ..model.tiles import TILE\n"
@@ -152,8 +147,8 @@ def test_the_digest_follows_the_code_the_kernel_module_imports(tmp_path, monkeyp
         return plan.kernel_sources("sgl_amd_mono.model.kernel")
 
     edits = {
-        aiter / "buffer_ops.py": "A = 1\n",
-        aiter / "dpp.py": "def shuffle():\n    return 1\n",
+        common / "buffer_ops.py": "A = 1\n",
+        common / "ops.py": "def shuffle():\n    return 1\n",
         model / "layout.py": "B = 1\n",
         model / "tiles.py": "TILE = 1\n",
         model / "runner.py": "C = 1\n",
@@ -169,3 +164,19 @@ def test_the_digest_follows_the_code_the_kernel_module_imports(tmp_path, monkeyp
             f.write_text(text.replace("1", "2"))
             assert digest() != before, f"an edit to imported {f.name} kept the key"
             f.write_text(text)
+
+
+def test_no_module_imports_aiters_kernel_helpers():
+    """The digest does not follow aiter: a kernel traced through its helpers would keep
+    its key when they change. ``common`` has ours."""
+    found = [
+        f"{f.relative_to(PACKAGE)}: {name}"
+        for f in sorted(PACKAGE.rglob("*.py"))
+        for name in plan._imported(
+            ".".join(("sgl_amd_mono", *f.relative_to(PACKAGE).with_suffix("").parts)),
+            ast.parse(f.read_bytes()),
+            f.name == "__init__.py",
+        )
+        if name.startswith("aiter.ops.flydsl.kernels")
+    ]
+    assert not found

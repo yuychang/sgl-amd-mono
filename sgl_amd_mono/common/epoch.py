@@ -7,11 +7,10 @@ wait deadline and the error words, then a mark per CTA."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.kernels_common import kernel_signature
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.guard import GUARD_WORDS
 from sgl_amd_mono.common.ops import (
     CM_DEV,
@@ -23,8 +22,11 @@ from sgl_amd_mono.common.sync import _spin
 
 
 def kernel_symbol(stem, **params):
-    """Kernel symbol that profilers demangle to ``aiter::<stem>_<params>``."""
-    name = f"{stem}_{kernel_signature(**params)}"
+    """Kernel symbol that profilers demangle to ``aiter::<stem>_<params>``: a bool as 0 or 1, and ``_`` for a
+    negative value's hyphen, which the assembler does not take in a symbol."""
+    values = {k: int(v) if isinstance(v, bool) else v for k, v in params.items()}
+    signature = "_".join(f"{k}{v}" for k, v in values.items()).replace("-", "_")
+    name = f"{stem}_{signature}"
     return f"_ZN5aiter{len(name)}{name}E"
 
 

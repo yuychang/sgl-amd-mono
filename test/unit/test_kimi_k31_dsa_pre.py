@@ -272,7 +272,7 @@ def test_dsa_step_enabled_mono_pre_handoff_and_cleanup(monkeypatch) -> None:
     monkeypatch.setattr(wide, "_routed", lambda *args, **kwargs: None)
     monkeypatch.setitem(
         sys.modules,
-        "aiter.ops.flydsl.kernels.tensor_shim",
+        "sgl_amd_mono.common.launch",
         SimpleNamespace(_run_compiled=lambda fn, *args: None),
     )
 

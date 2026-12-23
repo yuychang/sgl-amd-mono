@@ -195,9 +195,8 @@ class Glm53Runtime:
         device: torch.device,
         epochs: Optional[Glm53Epochs] = None,
     ):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
         from sgl_amd_mono.common import guard
+        from sgl_amd_mono.common.launch import _run_compiled
         from sgl_amd_mono.common.peer import PeerBuffer
 
         from .kernel import build_glm5_monokernel

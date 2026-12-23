@@ -4,12 +4,12 @@
 mono decode framework."""
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import bf16_pair, rsrc
 from sgl_amd_mono.common.sync import _spin
 

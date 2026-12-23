@@ -24,11 +24,11 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.launch import _run_compiled
 from sgl_amd_mono.common.ops import KernArgs, ld_i32, sload64, uniform
 from sgl_amd_mono.common.plan import (
     BLOCKS,

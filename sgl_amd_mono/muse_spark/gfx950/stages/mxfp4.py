@@ -17,9 +17,8 @@ reaches.
 """
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 
-from sgl_amd_mono.common.ops import permlane_swap, popcount
+from sgl_amd_mono.common.ops import permlane_swap, popcount, update_dpp_i32
 
 E2M1_MAX = 6.0
 

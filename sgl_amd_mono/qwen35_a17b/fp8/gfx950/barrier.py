@@ -18,9 +18,9 @@ import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr.typing import Int64, T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import CM_DEV, load_ptr64, rsrc
 from sgl_amd_mono.common.plan import THREADS, kernel_sources, key_tuple

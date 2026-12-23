@@ -20,12 +20,12 @@ logits that land last, and CTA `route_cta` also puts ROUTE (for the tests).
 import math
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.sync import POLL_MAX
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import mx_layout as L
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import (

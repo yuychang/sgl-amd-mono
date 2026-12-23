@@ -8,12 +8,12 @@ import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.ops import CM_DEV, clock, rsrc, uniform, wait_stores
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES

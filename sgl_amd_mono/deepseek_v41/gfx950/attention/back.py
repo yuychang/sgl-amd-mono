@@ -12,10 +12,10 @@ caller's hook); the stages hand off device-scope data behind tagged flags.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
     CM_DEV,

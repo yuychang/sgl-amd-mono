@@ -17,10 +17,10 @@ consumer to sum (``tile.f32_emit``).
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int64, T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import CM_NT, fp8_to_bf16x8, mfma_bf16, rsrc
 from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources, key_tuple
 from sgl_amd_mono.kimi_k3.gfx950.stages.wfmt import BF16, fp8_tile_byte

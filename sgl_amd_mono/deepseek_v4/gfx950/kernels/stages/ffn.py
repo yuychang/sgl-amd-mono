@@ -8,10 +8,10 @@
 """The MoE FFN of the DeepSeek-V4 MonoKernel: router, experts and the TP reduce."""
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.ops import (
     bf2_f32,
     bf16_pair,

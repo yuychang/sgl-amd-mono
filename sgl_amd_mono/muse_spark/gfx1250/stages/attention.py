@@ -45,13 +45,12 @@ import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import llvm
 from flydsl._mlir.dialects import rocdl as rocdl_raw
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from sgl_amd_mono.common import buffer_ops as bo
 from sgl_amd_mono.common.arch import WAVE
 from sgl_amd_mono.common.ops import (
     CM_DEV,
@@ -67,6 +66,7 @@ from sgl_amd_mono.common.ops import (
     read_lane_i32,
     rsrc,
     uniform,
+    update_dpp_i32,
     wmma_bf16,
     xshfl,
 )
