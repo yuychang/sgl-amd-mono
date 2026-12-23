@@ -60,6 +60,7 @@ from sgl_amd_mono.common.ops import (
     xshfl,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
+from sgl_amd_mono.common.sync import Agrees
 from sgl_amd_mono.kimi_k3.gfx950.attention.index_split import (
     _gload4,
     _lds_barrier,
@@ -394,7 +395,9 @@ def stage_merge(c, tag):
         unit = c["bid"] + ctas * (wave + pollers * i)
         if (wave < pollers) & (unit < tasks):
             ats = [part_quad(unit, s, q, lane, runs) for s in range(runs) for q in range(3)]
-            w = _poll_quads(c["part"], ats, tag, CM_DEV)
+            w = _poll_quads(
+                c["part"], ats, tag, CM_DEV, wave_agrees=Agrees.OWN_ADDRESS
+            )
             _mark(c, 6)
             words = [w[9 * s : 9 * s + 9] for s in range(runs)]
             lse = [_f32(words[s][8]) for s in range(runs)]
