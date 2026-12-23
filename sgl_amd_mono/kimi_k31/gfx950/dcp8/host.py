@@ -51,7 +51,7 @@ SPLIT_K_ROWS = 24
 # front.hip's shapes: the normed q, then the outputs of q_b (HEADS x 192) and wq_b
 Q_LORA, Q_B, WQ_B, NOPE = 1536, HEADS * 192, 32 * 128, 128
 # the row counts whose bytes and time were checked; the kernel takes 1 to 32
-FRONT_ROWS = frozenset({6, 8, 12, 16, 18, 24, 32})
+FRONT_ROWS = frozenset({6, 8, 12, 16, 18, 24, 30, 32})
 
 
 def refusal(attentions, *, dcp_size: int, dcp_comm_backend: str) -> Optional[str]:
