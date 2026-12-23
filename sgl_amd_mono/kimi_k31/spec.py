@@ -17,6 +17,7 @@ attention hands o_proj the same TP-local 12-head core as without it.
 
 from __future__ import annotations
 
+import logging
 import os
 
 import msgspec
@@ -31,6 +32,8 @@ from sgl_amd_mono.kimi_k31 import wide
 from sgl_amd_mono.kimi_k31.gfx950 import gemm, rmsnorm
 from sgl_amd_mono.kimi_k31.own import OWN
 from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
+
+logger = logging.getLogger(__name__)
 
 # SGLANG_AMD_MONO_K31_DCP8=scores,topk,tail: at DCP8, these launches in place of SGLang's own and AITER's. Off until
 # served.
@@ -161,7 +164,18 @@ def _own_gather(model, device) -> None:
 
     parallel = get_parallel()
     comm = gather_comm(parallel.tp_group.cpu_group, parallel.tp_rank, device)
-    use_ll_comm(k3._backbone(model), comm)
+    backbone = k3._backbone(model)
+    use_ll_comm(backbone, comm)
+    reads = [getattr(layer.mlp, "_hip", None) for layer in backbone.layers]
+    taken = sum(
+        hip is not None
+        and hip.next_attn_read is not None
+        and hip.next_attn_read.comm is comm
+        for hip in reads
+    )
+    if not taken:
+        raise RuntimeError("SGLANG_AMD_MONO_K31_OWN=gather: no layer runs this gather")
+    logger.info("monokernel: the exit gather of %d layers uses its own memory", taken)
 
 
 def gather_comm(cpu_group, rank: int, device):

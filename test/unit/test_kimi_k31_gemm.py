@@ -93,6 +93,15 @@ def test_other_operands_are_sglangs(gemms):
     assert not gemms.ran
 
 
+def test_a_shape_says_once_that_it_runs_here(gemms, caplog):
+    caplog.set_level("INFO", logger=gemm.__name__)
+    gemms.it.add([QKV], (5, 40))
+    w = torch.zeros(QKV, dtype=BF)
+    for m in (5, 5, 40, 6):
+        gemms.it(torch.zeros(m, QKV[1], dtype=BF), w)
+    assert [r.args[0] for r in caplog.records] == [(*QKV, 5), (*QKV, 40)]
+
+
 def test_split_launches_count_in_words_of_their_weight_and_split(gemms):
     gemms.it.add([QKV], (5, 40))
     a, b = (torch.zeros(QKV, dtype=BF) for _ in range(2))

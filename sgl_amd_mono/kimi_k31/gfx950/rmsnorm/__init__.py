@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 from pathlib import Path
 from typing import Optional
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 # the target of an MI355X with its features: without them the compiler emits other code
 ARCH = "gfx950:sramecc+:xnack-"
@@ -20,6 +23,10 @@ MAX_ROWS = 144
 SGLANG_READS = {
     "srt/layers/layernorm.py": ("RMSNorm", "forward_aiter", "variance_epsilon"),
 }
+
+
+# (width, rows) already logged: a server says once a shape that its norms run here
+_taken: set[tuple[int, int]] = set()
 
 
 @functools.cache
@@ -52,6 +59,11 @@ def rms_norm(norm, x: torch.Tensor) -> Optional[torch.Tensor]:
         return None
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     ops().rms_norm(out, x, w, norm.variance_epsilon)
+    if (key := (x.shape[1], x.shape[0])) not in _taken:
+        _taken.add(key)
+        logger.info(
+            "monokernel: one launch runs the RMSNorm of %d columns, %d rows", *key
+        )
     return out
 
 

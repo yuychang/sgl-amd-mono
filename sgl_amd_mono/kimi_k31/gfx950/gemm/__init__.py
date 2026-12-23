@@ -179,6 +179,7 @@ class Gemms:
         self.launches: dict[tuple[int, int, int], tuple] = {}
         self.slots: dict[tuple[int, int], int] = {}
         self.refused: set = set()
+        self.taken: set = set()
         words = (SPLIT_SLOTS, MAX_SPLIT_BLOCKS)
         self.tickets = torch.zeros(words, dtype=torch.int64, device=device)
         self.signals = torch.zeros(words, dtype=torch.int32, device=device)
@@ -253,6 +254,9 @@ class Gemms:
             slot = self._slot(weight, tile.split_k) if tile.split_k > 1 else 0
             args = self._tile_args(tile, x, weight, out, slot)
         _run_compiled(launch, *args, torch.cuda.current_stream())
+        if key not in self.taken:
+            self.taken.add(key)
+            logger.info("monokernel: one launch runs the GEMM %s", key)
         return out
 
 
