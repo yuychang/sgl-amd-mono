@@ -30,7 +30,7 @@ from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
 
 # SGLANG_AMD_MONO_K31_PREFILL_ROWS=N: o_proj of prefill batches past 4,096 tokens on row shards (gfx950/rows) in up to
-# N layers, each for 154 MB more a GPU. 0, off, until served.
+# N layers, each for 176 MB more a GPU. 0, off, until served.
 PREFILL_ROWS = int(os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_ROWS", "0"))
 
 SGLANG_READS = {
