@@ -55,6 +55,11 @@ class Tile(msgspec.Struct, frozen=True):
         split = "_split" if self.split_k > 1 else ""
         return f"k31_gemm_{self.m}x{self.n}x{self.k}x{self.stages}_w{w}{split}{nt}"
 
+    @property
+    def one_piece(self) -> bool:
+        """K adds in fp32 from end to end. Parts of K, or of a workgroup's K waves, are rounded to bf16 first."""
+        return self.split_k == self.waves[2] == 1
+
     def part_k(self, k: int) -> int:
         """K of every part but a shorter last one."""
         return _up(-(-k // self.split_k), DMA_VEC)

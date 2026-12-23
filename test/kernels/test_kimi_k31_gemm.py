@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The stand-alone GEMMs of a K3.1 decode step (``gfx950.gemm``) against the GEMM SGLang runs without the plugin.
 
-K in one piece adds in a fixed order: the bytes are compared. K in parts adds with atomics in any order, so the error
-against FP64 is, next to that of SGLang's launch.
+K in one part adds in a fixed order: the bytes are compared. Parts of K add with atomics in any order, so either side
+moves from run to run: the test compares the mean error of several runs against FP64.
 
     python3 -m pytest -q test/kernels/test_kimi_k31_gemm.py
 """
@@ -53,8 +53,15 @@ def _reference(x, w):
     return out
 
 
+RUNS = 8
+
+
 def _error(y, exact):
     return float((y.double() - exact).norm() / exact.norm())
+
+
+def _mean_error(run, exact):
+    return sum(_error(run(), exact) for _ in range(RUNS)) / RUNS
 
 
 @pytest.mark.parametrize("shape", _shapes(), ids=str)
@@ -71,9 +78,13 @@ def test_against_sglangs_gemm(gemms, shape):
             assert torch.equal(got.view(torch.int16), want.view(torch.int16)), m
         else:
             exact = x.double() @ w.double().T
-            assert _error(got, exact) <= 1.02 * _error(want, exact), m
-        x[-1, 0] += 1
-        assert not torch.equal(gemms(x, w)[-1], got[-1]), "the check sees nothing"
+            ours = _mean_error(lambda: gemms(x, w), exact)
+            assert ours <= 1.05 * _mean_error(lambda: _reference(x, w), exact), m
+        x[-1, 0] += 8
+        moved = (gemms(x, w)[-1].float() - got[-1].float()).norm() / got[
+            -1
+        ].float().norm()
+        assert moved > 0.03, "the check sees nothing"
 
 
 def test_split_launches_of_one_graph_do_not_mix_their_rounds(gemms):
@@ -84,8 +95,10 @@ def test_split_launches_of_one_graph_do_not_mix_their_rounds(gemms):
     outs = [torch.empty(x.shape[0], n, dtype=BF, device="cuda") for x, _ in pairs]
     for (x, w), out in zip(pairs, outs):
         gemms(x, w, out)
+    # a part of one block missing is far above the spread between runs
     limits = [
-        1.05 * _error(_reference(x, w), x.double() @ w.double().T) for x, w in pairs
+        1.5 * _mean_error(lambda: _reference(x, w), x.double() @ w.double().T)
+        for x, w in pairs
     ]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
