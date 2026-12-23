@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host side of the DCP8 attentions with a row's heads apart: the widths each serves and what SGLang's DSA backend calls in
-place of its MXFP8 launch and its attention. They write its bytes, and nothing in them waits for another rank."""
+"""Host side of the DCP8 attentions with a row's heads apart: the widths each serves and what SGLang's DSA backend calls
+in place of its MXFP8 launch and its attention. They write its bytes, and nothing in them waits for another rank."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from sgl_amd_mono.kimi_k31.gfx950 import dcp8_attention
 
 logger = logging.getLogger(__name__)
 
-# SGLANG_AMD_MONO_K31_ATTENTION_APART=48-108: the row counts that take ``attention.hip``, both ends included; unset, none
-# does. SGLANG_AMD_MONO_K31_ATTENTION_ROLES=36-108: the same for ``roles.hip``, 3 us a launch faster, which is asked first.
+# SGLANG_AMD_MONO_K31_ATTENTION_APART=48-108: the row counts that take ``attention.hip``, both ends included; unset,
+# none does. SGLANG_AMD_MONO_K31_ATTENTION_ROLES=36-108: the same for ``roles.hip``, which is faster and asked first.
 # Under 32 rows SGLang splits a row's keys, which sums in another order: there these are not its bytes.
 ENV = "SGLANG_AMD_MONO_K31_ATTENTION_APART"
 ROLES_ENV = "SGLANG_AMD_MONO_K31_ATTENTION_ROLES"

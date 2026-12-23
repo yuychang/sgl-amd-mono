@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The DCP8 attentions with a row's heads apart, on CPU: which steps they take, on how many blocks, what stays as it was."""
+"""The DCP8 attentions with a row's heads apart, on CPU: which steps they take, on how many blocks, what stays."""
 
 import re
 from pathlib import Path
@@ -115,7 +115,8 @@ def test_the_roles_have_every_head_tile_and_column_once():
     parts = {1: 4, 2: 2, 3: 1}
     line = re.search(r"PARTS = (TILES == 1 \? 4 : TILES == 2 \? 2 : 1);", text)
     assert line, "the waves of a head tile's columns"
-    for tiles, body in ((1, r"TILES == 1\) return (.*?);"), (2, r"TILES == 2\) return (.*?);"), (3, r"    return (w >= 3.*?);")):
+    rules = {n: rf"TILES == {n}\) return (.*?);" for n in (1, 2)} | {3: r"    return (w >= 3.*?);"}
+    for tiles, body in rules.items():
         rule = re.search(body, text)[1].replace("&&", "and")
         # C's a ? b : c, from the right
         while m := re.search(r"([^:?]*)\?([^:?]*):([^:?]*)$", rule):

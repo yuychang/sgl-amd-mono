@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The sparse attention of a DSA layer's decode step under DCP8 past 24 rows, in HIP C++: a row's heads on several compute
-units (``attention.hip``), and there each head's work on several waves (``roles.hip``). Both write the bytes of SGLang's
-launches (``host.py``). A library of its own: the other DCP8 launches keep their build."""
+"""The sparse attention of a DSA layer's decode step under DCP8 past 24 rows, in HIP C++: a row's heads on several
+compute units (``attention.hip``), and there each head's work on several waves (``roles.hip``). Both write the bytes of
+SGLang's launches (``host.py``). A library of its own: the other DCP8 launches keep their build."""
 
 from __future__ import annotations
 
