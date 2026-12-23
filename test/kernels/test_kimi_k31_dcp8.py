@@ -19,7 +19,7 @@ TAIL_ROWS = (1, 8, 17, 24, 25, 66, 96, 97, 128, 129, 144)
 # rows, context and the step the scores are rounded to: one chunk a row, several, ties that need the full rows
 TOPK_CASES = ((8, 43520, 0.0), (48, 43520, 0.02), (6, 300000, 0.0), (144, 9000, 0.0))
 # the front's: a block a chunk, and at 1M eight chunks a row, more than its select has blocks from 24 rows on
-FRONT_CASES = ((8, 43520, 0.0), (16, 300000, 0.02), (24, 1048576, 0.0), (32, 1048576, 0.02))  # fmt: skip
+FRONT_CASES = ((8, 43520, 0.0), (16, 300000, 0.02), (18, 1048576, 0.02), (24, 1048576, 0.0), (30, 43520, 0.0), (32, 1048576, 0.02))  # fmt: skip
 PATTERN = 0xA5
 
 pytestmark = pytest.mark.skipif(
@@ -276,8 +276,13 @@ def _check_topk(rank: int, device, cases) -> None:
 
 
 def _check_front(rank: int, device, cases) -> None:
-    """The front against SGLang's merged GEMM and w_kc and ``topk.hip``, on the server's order of calls."""
-    from sglang.kernels.ops.gemm.dsa_bmm96_hip import dsa_bmm96_wkc, tile_bmm96_weight
+    """The front against ``topk.hip`` and SGLang's merged GEMM and w_kc, which is ``dsa_bmm96_wkc`` or, past its rows,
+    ``torch.bmm``, on the server's order of calls."""
+    from sglang.kernels.ops.gemm.dsa_bmm96_hip import (  # fmt: skip
+        can_use_bmm96,
+        dsa_bmm96_wkc,
+        tile_bmm96_weight,
+    )
     from sglang.srt.layers.dcp.layout import get_dcp_lens
     from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
 
@@ -291,7 +296,8 @@ def _check_front(rank: int, device, cases) -> None:
         7
     )  # the ranks hold the same weights
     weights = [(torch.randn(22528, 1536, generator=gen, device=device) / 39).to(BF) for _ in range(2)]  # fmt: skip
-    w_kc = tile_bmm96_weight((torch.randn(96, 128, 512, generator=gen, device=device) / 11).to(BF))  # fmt: skip
+    w_kc_plain = (torch.randn(96, 128, 512, generator=gen, device=device) / 11).to(BF)
+    w_kc = tile_bmm96_weight(w_kc_plain)
     for rows, context, step in cases:
         width, pages = context // WORLD + 1, -(-context // (64 * WORLD))
         xs = [torch.empty(rows, 1536, dtype=BF, device=device) for _ in range(LAYERS)]
@@ -334,7 +340,11 @@ def _check_front(rank: int, device, cases) -> None:
             for i, x in enumerate(xs):
                 q = a16w16_linear(x, weights[i % 2])
                 absorbed = q.new_empty(rows, 96, 512)
-                dsa_bmm96_wkc(q[:, : 96 * 192].view(rows, 96, 192)[..., :128], w_kc, absorbed)  # fmt: skip
+                heads = q[:, : 96 * 192].view(rows, 96, 192)[..., :128]
+                if can_use_bmm96(heads, w_kc, k_dim=128):
+                    dsa_bmm96_wkc(heads, w_kc, absorbed)
+                else:
+                    torch.bmm(heads.transpose(0, 1), w_kc_plain, out=absorbed.transpose(0, 1))  # fmt: skip
                 outs += (q, *select(topk, i), absorbed)
             return outs
 
