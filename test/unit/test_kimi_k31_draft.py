@@ -661,17 +661,7 @@ def test_model_disable_reasons_gpu():
         )
 
 
-@pytest.mark.parametrize("save_kv_cache", [True, False])
-@pytest.mark.parametrize("fused", [True, False, None])
-def test_attention_prefix_stores_k_and_v_once(fused, save_kv_cache):
-    """Either the norm kernel or the backend stores K and V; fused=None: an SGLang without the choice."""
-    qkv = torch.arange(7 * 1024).view(7, 1024).to(torch.bfloat16)
-    store, seen = (object(), object(), object()), {}
-
-    def norm(rows, *args, **kwargs):
-        assert rows is qkv
-        seen["norm"] = kwargs
-
+def _attention(qkv, seen, **changes):
     def attention(q, k, v, forward_batch, **kwargs):
         seen.update(q=q, k=k, v=v, attention=kwargs)
         return q
@@ -683,28 +673,77 @@ def test_attention_prefix_stores_k_and_v_once(fused, save_kv_cache):
         kv_size=128,
         q_norm=SimpleNamespace(weight=None, variance_epsilon=dpm.EPS),
         k_norm=SimpleNamespace(weight=None),
-        rotary_emb=SimpleNamespace(cos_sin_cache=None),
+        rotary_emb=SimpleNamespace(cos_sin_cache=torch.zeros(4, 64)),
         num_heads=12,
         num_kv_heads=2,
         head_dim=64,
-        save_kv_cache=save_kv_cache,
+        v_scale=None,
+        save_kv_cache=True,
         attn=attention,
     )
-    if fused is not None:
-        attn.fused_kv_store = lambda forward_batch: store if fused else None
-    with patch("sglang.kernels.ops.attention.table_qk_norm_rope.table_qk_norm_rope_", norm):
-        _, stored = draft._attn_pre_o_proj(attn, None, None, None)
+    attn.__dict__.update(changes)
+    return attn
 
-    assert stored is bool(fused) and seen["norm"]["q_out"] is seen["q"]
-    if fused:
-        assert seen["norm"]["kv_store"] is store and "kv_out" not in seen["norm"]
-        assert torch.equal(torch.cat([seen["k"], seen["v"]], 1), qkv[:, dpm.KO :])
-        assert seen["k"].untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr()
-    else:
-        assert "kv_store" not in seen["norm"]
-        assert all(a is b for a, b in zip(seen["norm"]["kv_out"], (seen["k"], seen["v"])))
-    backend_stores = save_kv_cache and not fused
-    assert seen["attention"] == ({} if backend_stores else {"save_kv_cache": False})
+
+def _run_attention_prefix(attn, qkv, seen, *, on=True, dtype=torch.float8_e4m3fn):
+    """One prefix, both norm launches and the attention backend replaced; the backend's buffers."""
+    buffers = None
+    if dtype is not None:
+        buffers = (*(torch.zeros(16, 2, 64, dtype=dtype) for _ in "kv"), torch.arange(7))
+    backend = SimpleNamespace(get_fused_kv_write_buffers=lambda attn, batch: buffers)
+    resolve = SimpleNamespace(resolve=lambda mode: backend)
+
+    def launch(name):
+        return lambda given, *args, **kwargs: seen.update({name: kwargs, "qkv": given})
+
+    with (
+        patch.object(draft, "KV_STORE", on),
+        patch.object(draft.draft_qkv, "norm_rope_store", launch("one")),
+        patch(
+            "sglang.kernels.ops.attention.table_qk_norm_rope.table_qk_norm_rope_",
+            launch("sglang"),
+        ),
+        patch(
+            "sglang.srt.model_executor.forward_context.get_attn_backend",
+            lambda: resolve,
+        ),
+    ):
+        _, stored = draft._attn_pre_o_proj(attn, None, None, SimpleNamespace(forward_mode=None))
+    assert seen["qkv"] is qkv
+    return stored, buffers
+
+
+def test_one_launch_stores_k_and_v_and_the_backend_does_not():
+    qkv, seen = torch.arange(7 * 1024).view(7, 1024).to(torch.bfloat16), {}
+    stored, buffers = _run_attention_prefix(_attention(qkv, seen), qkv, seen)
+    assert stored and "sglang" not in seen
+    assert all(seen["one"][n] is b for n, b in zip(("k_cache", "v_cache", "rows"), buffers))
+    assert seen["one"]["q_out"] is seen["q"]
+    # the attention reads the block's own K and V where the kernel left them
+    assert torch.equal(torch.cat([seen["k"], seen["v"]], 1), qkv[:, dpm.KO :])
+    assert seen["k"].untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr()
+    assert seen["attention"] == {"save_kv_cache": False}
+
+
+@pytest.mark.parametrize(
+    "setup, changes",
+    (
+        (dict(on=False), {}),
+        (dict(dtype=None), {}),
+        (dict(dtype=torch.bfloat16), {}),
+        ({}, dict(save_kv_cache=False)),
+        ({}, dict(v_scale=0.5)),
+        ({}, dict(num_heads=6)),
+        ({}, dict(rotary_emb=SimpleNamespace(cos_sin_cache=torch.zeros(4, 64).bfloat16()))),
+    ),
+)
+def test_otherwise_the_backend_stores_k_and_v(setup, changes):
+    qkv, seen = torch.zeros(7, 1024, dtype=torch.bfloat16), {}
+    attn = _attention(qkv, seen, **changes)
+    stored, _ = _run_attention_prefix(attn, qkv, seen, **setup)
+    assert not stored and "one" not in seen
+    assert all(a is b for a, b in zip(seen["sglang"]["kv_out"], (seen["k"], seen["v"])))
+    assert seen["attention"] == ({} if attn.save_kv_cache else {"save_kv_cache": False})
 
 
 def test_kv_stores_are_reported_once_every_size_is_captured(caplog):

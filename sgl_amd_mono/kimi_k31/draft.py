@@ -59,6 +59,7 @@ from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.kimi_k31.gfx950 import draft_post_mlp as dpm
+from sgl_amd_mono.kimi_k31.gfx950 import draft_qkv
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,9 @@ NUM_LAYERS = 5
 # SGLANG_AMD_MONO_K31_DRAFT_MARKOV=1: the Markov block's steps, five launches each, as one launch
 # (gfx950/draft_markov.py). Off until it is served.
 MARKOV = os.environ.get("SGLANG_AMD_MONO_K31_DRAFT_MARKOV", "0") == "1"
+# SGLANG_AMD_MONO_K31_DRAFT_KV_STORE=1: a layer's norm and rotary launch also casts K and V to FP8
+# and stores them, in place of three more launches (gfx950/draft_qkv.py). Same bits. Off until it is served.
+KV_STORE = os.environ.get("SGLANG_AMD_MONO_K31_DRAFT_KV_STORE", "0") == "1"
 
 DRAFT_CONFIG = dict(
     model_type="qwen3",
@@ -382,6 +386,11 @@ SGLANG_READS = {
         "LogitsProcessorOutput",
         "next_token_logits",
         "hidden_states",
+    ),
+    "srt/model_executor/forward_context.py": ("get_attn_backend",),
+    "srt/layers/attention/base_attn_backend.py": (
+        "get_fused_kv_write_buffers",
+        "resolve",
     ),
     "srt/runtime_context.py": (
         "get_exec",
@@ -1052,26 +1061,58 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return reasons
 
 
+def _kv_cache_rows(attn, forward_batch):
+    """(K cache, V cache, a row for each token) where the attention backend would store this
+    layer's K and V, or None where only the backend can."""
+    if (
+        not KV_STORE
+        or not attn.save_kv_cache
+        or attn.v_scale is not None
+        or attn.rotary_emb.cos_sin_cache.dtype != torch.float32
+        or (attn.num_heads, attn.num_kv_heads, attn.head_dim)
+        != (draft_qkv.HEADS_Q, draft_qkv.HEADS_K, draft_qkv.HEAD_DIM)
+    ):
+        return None
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
+    buffers = backend.get_fused_kv_write_buffers(attn.attn, forward_batch)
+    if buffers is None or buffers[0].dtype != torch.float8_e4m3fn:
+        return None
+    return buffers
+
+
 def _attn_pre_o_proj(
     attn, positions, hidden_states, forward_batch
 ) -> tuple[torch.Tensor, bool]:
     """Run ``DFlashAttention`` up to (excluding) ``o_proj``: its local ``[m, KO]``, and
     whether the norm kernel stored K and V."""
     qkv, _ = attn.qkv_proj(hidden_states)
-    kv_store = None
-    if attn.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
+    by_table = attn.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16
+    cached = _kv_cache_rows(attn, forward_batch) if by_table else None
+    if cached is not None:
+        q = qkv.new_empty((qkv.shape[0], attn.q_size))
+        k_cache, v_cache, cache_rows = cached
+        draft_qkv.norm_rope_store(
+            qkv,
+            positions,
+            attn.q_norm.weight,
+            attn.k_norm.weight,
+            attn.rotary_emb.cos_sin_cache,
+            eps=attn.q_norm.variance_epsilon,
+            q_out=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            rows=cache_rows,
+        )
+        _, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+    elif by_table:
         from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 
-        # Set where the kernel can also store K and V in the cache; they then stay in qkv's rows.
-        if hasattr(attn, "fused_kv_store"):  # SGLang may be older
-            kv_store = attn.fused_kv_store(forward_batch)
-        if kv_store is None:
-            k = qkv.new_empty((qkv.shape[0], attn.kv_size))
-            v = torch.empty_like(k)
-            kv_args = {"kv_out": (k, v)}
-        else:
-            _, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
-            kv_args = {"kv_store": kv_store}
+        kv_out = (
+            qkv.new_empty((qkv.shape[0], attn.kv_size)),
+            qkv.new_empty((qkv.shape[0], attn.kv_size)),
+        )
         q = qkv.new_empty((qkv.shape[0], attn.q_size))
         table_qk_norm_rope_(
             qkv,
@@ -1083,9 +1124,10 @@ def _attn_pre_o_proj(
             attn.num_kv_heads,
             attn.head_dim,
             attn.q_norm.variance_epsilon,
+            kv_out=kv_out,
             q_out=q,
-            **kv_args,
         )
+        k, v = kv_out
     else:
         from sglang.srt.models.dflash import apply_qk_norm
 
@@ -1099,9 +1141,9 @@ def _attn_pre_o_proj(
             allow_inplace=not attn.use_gemma_norm,
         )
         q, k = attn.rotary_emb(positions, q, k)
-    save = attn.save_kv_cache and kv_store is None
+    save = attn.save_kv_cache and cached is None
     kwargs = {} if save else {"save_kv_cache": False}
-    return attn.attn(q, k, v, forward_batch, **kwargs), kv_store is not None
+    return attn.attn(q, k, v, forward_batch, **kwargs), cached is not None
 
 
 def _ensure_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
