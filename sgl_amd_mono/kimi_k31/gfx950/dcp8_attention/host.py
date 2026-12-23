@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host side of the DCP8 attention with a row's heads apart: the widths it serves and what SGLang's DSA backend calls in
-place of its MXFP8 launch and its attention. It writes their bytes, and nothing in it waits for another rank."""
+"""Host side of the DCP8 attentions with a row's heads apart: the widths each serves and what SGLang's DSA backend calls in
+place of its MXFP8 launch and its attention. They write its bytes, and nothing in them waits for another rank."""
 
 from __future__ import annotations
 
@@ -15,9 +15,11 @@ from sgl_amd_mono.kimi_k31.gfx950 import dcp8_attention
 
 logger = logging.getLogger(__name__)
 
-# SGLANG_AMD_MONO_K31_ATTENTION_APART=48-108: the row counts that take the launch, both ends included; unset, none does.
-# Up to 24 rows ``sparse_partial`` is faster.
+# SGLANG_AMD_MONO_K31_ATTENTION_APART=48-108: the row counts that take ``attention.hip``, both ends included; unset, none
+# does. SGLANG_AMD_MONO_K31_ATTENTION_ROLES=36-108: the same for ``roles.hip``, 3 us a launch faster, which is asked first.
+# Under 32 rows SGLang splits a row's keys, which sums in another order: there these are not its bytes.
 ENV = "SGLANG_AMD_MONO_K31_ATTENTION_APART"
+ROLES_ENV = "SGLANG_AMD_MONO_K31_ATTENTION_ROLES"
 
 # attention.hip's shapes: heads, the 16 of them a wave holds, latent, RoPE channels, KV row bytes
 HEADS, WAVE_HEADS, LATENT, ROPE, KV_BYTES = 96, 16, 512, 64, 656
@@ -25,14 +27,14 @@ HEADS, WAVE_HEADS, LATENT, ROPE, KV_BYTES = 96, 16, 512, 64, 656
 MAX_ROWS = BLOCKS // 2
 
 
-def served_widths(widths, tokens: int, limits: Optional[str] = None) -> tuple[int, ...]:
-    """The routed widths a verify step of ``tokens`` rows a request has, within ``limits`` ("lo-hi", from ``ENV``)."""
-    limits = os.environ.get(ENV, "") if limits is None else limits
+def served_widths(widths, tokens: int, limits: Optional[str] = None, env: str = ENV) -> tuple[int, ...]:
+    """The routed widths a verify step of ``tokens`` rows a request has, within ``limits`` ("lo-hi", from ``env``)."""
+    limits = os.environ.get(env, "") if limits is None else limits
     if not limits:
         return ()
     lo, hi = (int(x) for x in limits.split("-"))
     if not 0 < lo <= hi <= MAX_ROWS:
-        raise ValueError(f"{ENV}={limits}: rows from 1 to {MAX_ROWS}")
+        raise ValueError(f"{env}={limits}: rows from 1 to {MAX_ROWS}")
     return tuple(sorted({w for w in widths if lo <= w <= hi and w % tokens == 0}))
 
 
@@ -45,16 +47,23 @@ def groups_of(rows: int) -> int:
 class HeadsApart:
     """The launch at the row counts ``widths``; a step of another leaves None."""
 
+    how = ""
+
     def __init__(self, widths, device: torch.device) -> None:
         self.widths = frozenset(widths)
         for rows in {groups_of(w): w for w in sorted(self.widths)}.values():
             self._warm_up(rows, device)
         logger.info(
             "monokernel: the DSA sparse attention of %s verify rows runs in one launch, a row's heads on %s "
-            "compute units",
+            "compute units%s",
             sorted(self.widths),
             "/".join(map(str, sorted({groups_of(w) for w in self.widths}))),
+            self.how,
         )
+
+    @staticmethod
+    def _launch(*args) -> None:
+        dcp8_attention.ops().attend(*args)
 
     def _warm_up(self, rows: int, device: torch.device) -> None:
         """One launch on zeros: every slot is KV row 0, one key a row."""
@@ -88,10 +97,30 @@ class HeadsApart:
             return None
         out = torch.empty((rows, HEADS, LATENT), dtype=torch.bfloat16, device=q_nope.device)
         lse = torch.empty((rows, HEADS), dtype=torch.float32, device=q_nope.device)
-        dcp8_attention.ops().attend(
+        self._launch(
             q_nope, q_rope, kv.view(torch.uint8).view(-1, KV_BYTES), slots, lens, out, lse, sm_scale, groups_of(rows),
         )  # fmt: skip
         return out, lse
+
+
+class Roles(HeadsApart):
+    """The same bytes with a head's work on several waves of its block (``roles.hip``)."""
+
+    how = ", the work of a head on several waves"
+
+    @staticmethod
+    def _launch(*args) -> None:
+        dcp8_attention.ops().attend_roles(*args)
+
+
+def install(widths, tokens: int, device: torch.device, attend: Callable) -> Callable:
+    """The launches the environment asks for ahead of ``attend``: ``roles.hip``, then ``attention.hip``, then that."""
+    launches = [
+        launch(rows, device).attend
+        for env, launch in ((ROLES_ENV, Roles), (ENV, HeadsApart))
+        if (rows := served_widths(widths, tokens, env=env))
+    ]
+    return first_of(*launches, attend) if launches else attend
 
 
 def first_of(*attends: Callable) -> Callable:

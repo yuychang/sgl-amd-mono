@@ -152,10 +152,12 @@ def _install_dcp8(model, runner, widths) -> None:
     attention = None
     if "attention" in DCP8:
         served = sparse_partial_host.served_widths(widths, wide.tokens())
-        attention = sparse_partial_host.SparsePartial(runner, served).attend
-        if apart := dcp8_attention_host.served_widths(widths, wide.tokens()):
-            launch = dcp8_attention_host.HeadsApart(apart, runner.device)
-            attention = dcp8_attention_host.first_of(launch.attend, attention)
+        attention = dcp8_attention_host.install(
+            widths,
+            wide.tokens(),
+            runner.device,
+            sparse_partial_host.SparsePartial(runner, served).attend,
+        )
     group = parallel.dcp_group
     host.build(
         DCP8,

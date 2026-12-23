@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The DCP8 attention with a row's heads apart, on CPU: which steps it takes, on how many blocks, what stays as it was."""
+"""The DCP8 attentions with a row's heads apart, on CPU: which steps they take, on how many blocks, what stays as it was."""
 
 import re
 from pathlib import Path
@@ -20,6 +20,10 @@ def launched(monkeypatch):
     class Ops:
         def attend(self, *args):
             calls.append(args)
+            args[5].fill_(1), args[6].fill_(2)
+
+        def attend_roles(self, *args):
+            calls.append((*args, "roles"))
             args[5].fill_(1), args[6].fill_(2)
 
     monkeypatch.setattr(dcp8_attention, "ops", Ops)
@@ -86,9 +90,44 @@ def test_the_present_kernel_still_gets_every_other_step(launched):
     assert attend(**_step(48))[0].shape == (48, 96, 512) and asked == [24, 42]
 
 
+def test_the_launches_asked_for_come_first_and_the_present_one_stays_behind(launched, monkeypatch):
+    present, cpu, widths = (lambda **step: "present"), torch.device("cpu"), range(1, 109)
+    for env in (host.ENV, host.ROLES_ENV):
+        monkeypatch.delenv(env, raising=False)
+    assert host.install(widths, 6, cpu, present) is present
+    monkeypatch.setenv(host.ENV, "48-108")
+    monkeypatch.setenv(host.ROLES_ENV, "36-72")
+    attend = host.install(widths, 6, cpu, present)
+    launched.clear()
+    took = {}
+    for rows in (30, 36, 42, 48, 72, 78, 108):
+        out = attend(**_step(rows))
+        took[rows] = out if out == "present" else launched[-1][-1]
+    assert took == {30: "present", 36: "roles", 42: "roles", 48: "roles", 72: "roles", 78: 3, 108: 2}
+    assert [c[8] for c in launched] == [6, 6, 3, 3, 3, 2]  # blocks a row
+    # a pool past 32-bit offsets is SGLang's, whatever is asked for
+    far = torch.empty(0x7FFFFFFF // host.KV_BYTES + 1, 1, host.KV_BYTES, dtype=torch.uint8, device="meta")
+    assert attend(**_step(48, kv=far)) == "present"
+
+
+def test_the_roles_have_every_head_tile_and_column_once():
+    text = dcp8_attention.sources()["roles.hip"]
+    parts = {1: 4, 2: 2, 3: 1}
+    line = re.search(r"PARTS = (TILES == 1 \? 4 : TILES == 2 \? 2 : 1);", text)
+    assert line, "the waves of a head tile's columns"
+    for tiles, body in ((1, r"TILES == 1\) return (.*?);"), (2, r"TILES == 2\) return (.*?);"), (3, r"    return (w >= 3.*?);")):
+        rule = re.search(body, text)[1].replace("&&", "and")
+        # C's a ? b : c, from the right
+        while m := re.search(r"([^:?]*)\?([^:?]*):([^:?]*)$", rule):
+            rule = rule[: m.start()] + f" ({m[2].strip()} if {m[1].strip()} else {m[3].strip()}) "
+        of = [eval(rule, {"w": w}) for w in range(8)]
+        assert sorted(p for p in of if p >= 0) == list(range(tiles * parts[tiles])), (tiles, of)
+        assert all(p < 0 for p in of[:tiles]), "a scores wave has no columns"
+
+
 def test_a_library_of_its_own_with_aiters_headers():
     src = dcp8_attention.sources()
-    own = {"attention.hip", "mla.h"}
+    own = {"attention.hip", "roles.hip", "mla.h"}
     assert set(src) == {"device.h", *own, *dcp8_attention.OPUS} and not own & set(dcp8.sources())
     text = src["mla.h"]
     for name, value in (("Q_TILE_SIZE_", host.WAVE_HEADS), ("NUM_WARPS_", 8)):
