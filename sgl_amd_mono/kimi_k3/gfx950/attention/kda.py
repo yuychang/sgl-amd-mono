@@ -128,8 +128,8 @@ W_BF16, W_FP8, W_FP8_SHUFFLED = wfmt.BF16, wfmt.FP8, wfmt.FP8_SHUFFLED
 W_BF16_TILED = wfmt.BF16_TILED
 # timeline points: start, slice, gate, mix, x in LDS and both groups' weights
 # issued, the second group's MFMAs, PROJ out, k.stage, k.front's inputs,
-# k.front, k.recur, k.norm
-TL_POINTS = 12
+# k.front, k.recur, k.norm; 12 in_proj's first weights issued, 13 in registers (``drain`` only), 14 x in LDS
+TL_POINTS = 15
 
 assert 0 < MAX_ONE and NA == 8 * GSL
 
@@ -298,7 +298,7 @@ def w_scaled(c, rg, r, v):
 def load_x(c):
     """Every slice's x ready -> the bf16 x rows into LDS (rows padded)."""
     s, tid = c["S"], c["tid"]
-    if tid < NA:
+    if tid < c.get("x_flags", NA):  # a flag a seam CTA
         c["poll"]([(c["xrdy"], tid, 1)])
     gpu.barrier()
     words = s * HIDDEN // 8  # 16 B chunks
@@ -366,7 +366,7 @@ def load_x_direct(c):
     """``load_x`` with the rows sent from memory straight into LDS: no registers, so a CTA whose
     registers are full of weights still has every load out at once."""
     s, tid, wave = c["S"], c["tid"], c["wave"]
-    if tid < NA:
+    if tid < c.get("x_flags", NA):
         c["poll"]([(c["xrdy"], tid, 1)])
     gpu.barrier()
     unit, row = HIDDEN // 8, (HIDDEN + LDS_PAD) // 8  # 16 B units of a row, and of its padded LDS row
@@ -387,15 +387,30 @@ def load_x_direct(c):
 
 
 @flyc.jit
+def weights_out(c):
+    """A timeline build's points between in_proj's weights and x. A wave's loads return in issue order, so the
+    poll on x also waits for the weights: only a ``drain`` build, which waits for them first, tells the two apart."""
+    on, tls, tid, drain = c["on"], c["tls"], c["tid"], c.get("drain", False)
+    if const_expr(on):
+        rocdl.sched_barrier(0)
+        stamp(on, tls, tid, 12)
+        if const_expr(drain):
+            wait_vmem()
+            stamp(on, tls, tid, 13)
+
+
+@flyc.jit
 def gemv_one(c, rg, ops):
     """Rows 16 rg .. of in_proj, a CTA that holds a KDA task: -> PROJ, from
     the row group's weight operands ``ops`` (``gemv_loads``, issued earlier)."""
     on, tls, tid = c["on"], c["tls"], c["tid"]
+    weights_out(c)
     if const_expr(c.get("x_direct", False)):
         # through registers the rows came in 14 round trips: this CTA's are full of weights
         load_x_direct(c)
     else:
         load_x(c)
+    stamp(on, tls, tid, 14)
     stamp(on, tls, tid, 4)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(PER_WAVE):
@@ -416,7 +431,9 @@ def gemv_two(c, rg0):
     weight."""
     on, tls, tid = c["on"], c["tls"], c["tid"]
     ops0 = gemv_loads(c, rg0, range(PER_WAVE))
+    weights_out(c)
     load_x(c)
+    stamp(on, tls, tid, 14)
     ops1 = []
     acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(PER_WAVE):
@@ -432,6 +449,32 @@ def gemv_two(c, rg0):
     stamp(on, tls, tid, 5)
     gemv_put(c, rg0, [acc0, acc1])
     stamp(on, tls, tid, 6)
+
+
+@flyc.jit
+def gemv_ahead(c, rg0, ahead):
+    """``gemv_two``'s two row groups with the first and ``ahead`` of the second's PER_WAVE chunks in
+    registers before x is waited for; the rest under the first group's MFMAs. -> the accumulators
+    (``gemv_put`` is the caller's)."""
+    on, tls, tid = c["on"], c["tls"], c["tid"]
+    ops0 = gemv_loads(c, rg0, range(PER_WAVE))
+    ops1 = gemv_loads(c, rg0 + 1, range(ahead))
+    weights_out(c)
+    load_x_direct(c)
+    stamp(on, tls, tid, 14)
+    acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(PER_WAVE):
+        if const_expr(ahead + i < PER_WAVE):
+            ops1 += gemv_loads(c, rg0 + 1, [ahead + i])
+            rocdl.sched_barrier(0)
+        acc0 = gemv_chunk(c, i, ops0[i], acc0)
+        rocdl.sched_barrier(0)
+    stamp(on, tls, tid, 4)
+    acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(PER_WAVE):
+        acc1 = gemv_chunk(c, i, ops1[i], acc1)
+    stamp(on, tls, tid, 5)
+    return [acc0, acc1]
 
 
 # ---------------------------------------------------------------- kda
@@ -896,8 +939,17 @@ def kda_norm(c, k, req, h, ch):
 
 
 @flyc.jit
+def gemv_put_held(c, holds, rg0, accs):
+    on, tls, tid = c["on"], c["tls"], c["tid"]
+    if holds:
+        gemv_put(c, rg0, accs)
+        stamp(on, tls, tid, 6)
+
+
+@flyc.jit
 def kda_tasks(c, on, tls):
     s, L, tid, bid = c["S"], c["L"], c["tid"], c["bid"]
+    put_after = c.get("put_after")  # read before the traced loop
     for task in range(bid, c["tasks"], BLOCKS):
         req = task // (NH * NVCH)
         h = (task // NVCH) % NH
@@ -918,6 +970,9 @@ def kda_tasks(c, on, tls):
             # task's loads: the task then waits on PROJ with everything else in
             if task < c["one"]:
                 gemv_one(c, task, gemv_loads(c, task, range(PER_WAVE)))
+            if const_expr(put_after is not None):
+                # the CTA's own in_proj results, held back so that the task's loads run under them
+                gemv_put_held(c, put_after[0], put_after[1], put_after[2])
         kda_stage_late(c, k, req, h, ch)
         kda_front(c, k, req, h, ch)
         stamp(on, tls, tid, 9)

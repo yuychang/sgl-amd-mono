@@ -7,6 +7,7 @@ from typing import Any, Optional
 import torch
 
 from sgl_amd_mono.kimi_k3.gfx950 import k1, kda_layer
+from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
 from sgl_amd_mono.kimi_k3.gfx950.attention import kda
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
 from sgl_amd_mono.kimi_k3.gfx950.stages.moe import UP_N
@@ -16,7 +17,11 @@ def key_of(k1_layer: Optional[k1.K1Layer], k2_key: Any, x_direct: bool = False):
     """The merged build of a layer's K1 and K2 builds, or None where it has none."""
     if k1_layer is None or not kda_layer.supported(k1_layer.key, k2_key):
         return None
-    return kda_layer.KdaLayerBuild(k1=k1_layer.key, k2=k2_key, x_direct=x_direct)
+    return kda_layer.KdaLayerBuild(
+        k1=k1_layer.key, k2=k2_key, x_direct=x_direct,
+        # K2's options name the MLP's seam; the attention's stays, and with it K1's bits
+        mlp_seam_only=bool(k2_key.opt & k2.OPT_QUARTERS),
+    )  # fmt: skip
 
 
 def _run(runner, packed, prefix_in, blocks, out, state: dict) -> None:
