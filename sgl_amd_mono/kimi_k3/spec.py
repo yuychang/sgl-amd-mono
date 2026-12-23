@@ -1592,6 +1592,7 @@ class _Built:
     dsa_core = None  # dsa_core_host.DsaCore, under DSA_CORE: in place of the two above
     runs: dict = {}  # {launch width: {DSA layer: kda_run_host.Run}}, under FOUR_LAYERS
     _launched: Any = None  # (the last layer an earlier layer's run has launched, its output)
+    _ran = 0  # the runs launched in this step
 
     def __init__(self, model, runner, by_width: dict, k1_by_width: dict) -> None:
         self.model = model
@@ -1663,7 +1664,7 @@ class _Built:
         k1_batch = self._k1_by_width[self._plan.key.rows]
         self._k1_state = k1_mod.prepare(k1_batch, forward_batch)
         self._k1_engaged = []
-        self._launched = None
+        self._launched, self._ran = None, 0
         self._check_handoff = []
         hidden = m.embed_tokens(input_ids) if input_embeds is None else input_embeds
         start(forward_batch)
@@ -1684,6 +1685,13 @@ class _Built:
         # Once a step, after the last layer: the conv inputs handed back to
         # SGLang's speculative window, which only reads them at accept.
         k1_mod.finish(k1_batch, self._k1_state, self._k1_engaged)
+        built = self.runs.get(self._plan.key.rows)
+        if built and torch.cuda.is_current_stream_capturing():
+            # a replay launches exactly what its capture did
+            logger.info(
+                "monokernel: graph captured at %d rows: %d of %d four-layer launches, %d layers fell back to their own",
+                self._plan.key.rows, self._ran, len(built), sum(len(r.layers) for r in built.values()) - 4 * self._ran,
+            )  # fmt: skip
         if self._check:
             from sgl_amd_mono.kimi_k3 import check as check_mod
 
@@ -1768,6 +1776,7 @@ class _Built:
             logger.warning("monokernel: no operand table for the run from layer %d in this capture: separate launches", packed.i)
             return None
         out, last = got
+        self._ran += 1
         self._launched = (packed.i + len(run.layers) - 1, last)
         return out
 

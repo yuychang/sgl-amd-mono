@@ -228,6 +228,7 @@ def test_the_forward_walks_over_a_runs_layers(monkeypatch, captured, covered, ta
         hidden = seen[i] = model._layer(i, hidden, batch, None)
     assert model._launched is None and bank.num_valid_blocks == 8  # layer 84 wrote one
     assert all(seen[i] == f"out {i}" for i in (*range(75, 92, 4), 78, 82, 86, 90, 92))  # what the draft keeps, what a later launch reads
+    assert model._ran == (4 if taken else 3 if captured else 0)  # what the capture's log line reports
     if taken:
         assert calls == ["run 75", "run 79", "run 83", "run 87", "k2 91", "k2 92"]
         assert model._k1_engaged == [i for i in range(75, 93) if i not in DSA]
