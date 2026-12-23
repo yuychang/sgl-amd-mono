@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""o_proj on row shards on CPU: the constants host and kernel share, which batches it takes, and what it makes of them."""
+"""o_proj on row shards on CPU: the constants host and kernel share, the batches it takes, what it makes of them."""
 
 import re
 from types import SimpleNamespace
