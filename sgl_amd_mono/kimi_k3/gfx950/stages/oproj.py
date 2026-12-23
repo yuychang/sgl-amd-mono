@@ -51,6 +51,7 @@ from sgl_amd_mono.common.plan import (
     pair_layout,
 )
 from sgl_amd_mono.common.sync import (
+    Agrees,
     Mailbox,
     poll_sent,
     preg,
@@ -327,7 +328,16 @@ def stage_reduce(c, task):
             # consecutive threads read consecutive words; re-armed after the mix
             t, cp = sent_item(tid, s)
             col = task * COLS + 2 * cp
-            lo, hi = sent_sum(c["ars_own"], col, t, s, HIDDEN, TP, rearm=False)
+            lo, hi = sent_sum(
+                c["ars_own"],
+                col,
+                t,
+                s,
+                HIDDEN,
+                TP,
+                rearm=False,
+                wave_agrees=Agrees.OWN_ADDRESS,
+            )
         else:
             t = tid // (COLS // 2)
             cp = tid % (COLS // 2)
@@ -337,6 +347,7 @@ def stage_reduce(c, task):
                 c["ar_own"],
                 lambda src: ((src * s + t) * HIDDEN + col) // 2,
                 TP,
+                wave_agrees=Agrees.OWN_ADDRESS,
             )
         fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
         fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
@@ -361,7 +372,9 @@ def stage_reduce_half(c, task):
         lives = []
         for k in items:
             lives += [k < n] * TP
-        ws = poll_sent(c["ars_own"], idx, lives, rearm=False)
+        ws = poll_sent(
+            c["ars_own"], idx, lives, rearm=False, wave_agrees=Agrees.OWN_ADDRESS
+        )
         for r in range_constexpr(len(items)):
             t, cp = tcs[r]
             lo, hi = bf2_f32(ws[r * TP])
