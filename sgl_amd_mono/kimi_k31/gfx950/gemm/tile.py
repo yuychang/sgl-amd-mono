@@ -20,6 +20,7 @@ from flydsl.compiler.protocol import extract_to_ir_values
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from sgl_amd_mono.common.ops import clock
 from sgl_amd_mono.common.plan import kernel_sources
 
 SOURCES = kernel_sources(__name__)
@@ -31,6 +32,9 @@ WAVE = 64
 MMA_M, MMA_N, MMA_K = 16, 16, 32
 # a split launch's words: one int64 ticket counter and one int32 signal a block of C
 MAX_SPLIT_BLOCKS = 2048
+# a part whose block is not zeroed after 5 s of the 100 MHz clock traps; it looks at the clock every 64 polls
+WAIT_TICKS = 5 * 100_000_000
+CHECK_POLLS = 64
 
 
 class Tile(msgspec.Struct, frozen=True):
@@ -96,8 +100,8 @@ def _sync_ptr(tensor, index, dtype):
 
 
 @functools.cache
-def build(tile: Tile, sources=SOURCES):
-    """The launcher of one tile, for any M, N and K it fits."""
+def build(tile: Tile, wait_ticks: int = WAIT_TICKS, sources=SOURCES):
+    """The launcher of one tile, for any M, N and K it fits. A split launch traps after ``wait_ticks`` of waiting."""
     bm, bn, bk, stages = tile.m, tile.n, tile.k, tile.stages
     mw, nw, kw = tile.waves
     threads, split = tile.threads, tile.split_k > 1
@@ -306,7 +310,7 @@ def build(tile: Tile, sources=SOURCES):
         for i in range_constexpr(fx.size(rounded.shape).unpack()):
             block_lds[fx.get_scalar(acc_row[i]), fx.get_scalar(acc_col[i])] = rounded[i]
         if const_expr(split):
-            _wait_zeroed(signals, tid, launch_tag)
+            _wait_zeroed(signals, tid, launch_tag, wait_ticks)
         else:
             gpu.barrier()
 
@@ -453,14 +457,22 @@ def _publish(signals, part, tid, tag):
 
 
 @flyc.jit
-def _wait_zeroed(signals, tid, tag):
+def _wait_zeroed(signals, tid, tag, wait_ticks):
     if tid == 0:
         seen = tag + 1
+        polls = fx.Int32(0)
+        start = fx.Int64(0)
         while seen != tag:
             seen = fx.generic_load(
                 _sync_ptr(signals, fx.block_idx.x, fx.Int32),
                 memory_order=fx.AtomicOrdering.Monotonic,
                 syncscope="agent",
             )
+            polls = polls + 1
+            if polls % CHECK_POLLS == 0:
+                now = clock()
+                start = (polls == CHECK_POLLS).select(now, start)
+                if now - start > fx.Int64(wait_ticks):
+                    llvm.InlineAsmOp(None, [], "s_trap 2", "", has_side_effects=True)
     rocdl.sched_barrier(0)
     gpu.barrier()
