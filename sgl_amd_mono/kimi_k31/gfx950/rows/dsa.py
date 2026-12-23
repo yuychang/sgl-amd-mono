@@ -26,7 +26,6 @@ from sgl_amd_mono.kimi_k31.gfx950.rows import host
 logger = logging.getLogger(__name__)
 
 SGLANG_READS = {
-    "srt/models/kimi_k3.py": ("_k3_bf16_gemm",),
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "fused_qk_rmsnorm_bf16",
     ),
@@ -173,7 +172,6 @@ class RowsAttention:
             kimi_k3_mla_output_gate,
         )
         from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
-        from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
 
         attn = self.attn
         size, valid = host.shard(tokens, self.rank)
@@ -200,7 +198,7 @@ class RowsAttention:
         torch.bmm(latent.transpose(0, 1), attn.w_vc_qrep, out=core.transpose(0, 1))
         core = kimi_k3_mla_output_gate(core.flatten(1, 2), a16w16_linear(x, self.gate))
         out = x.new_empty((size, host.HIDDEN))
-        _k3_bf16_gemm(core, self.o_proj_weight, out=out[:valid])
+        host.whole_product(core, self.o_proj_weight, out[:valid])
         return out
 
     def _latents(self, x: torch.Tensor, batch):
