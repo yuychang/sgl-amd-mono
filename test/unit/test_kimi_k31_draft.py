@@ -643,13 +643,13 @@ def test_model_disable_reasons_gpu():
             "sglang.srt.models.dflash.apply_qk_norm",
             side_effect=lambda q, k, *a, **kw: (q, k),
         ):
-            pre_out = draft._attn_pre_o_proj(
+            pre_out, stored = draft._attn_pre_o_proj(
                 attn0,
                 torch.arange(7, device=dev),
                 torch.zeros((7, dpm.H), dtype=torch.bfloat16, device=dev),
                 None,
             )
-        assert pre_out.shape == (7, dpm.KO)
+        assert pre_out.shape == (7, dpm.KO) and not stored
 
     with patch(
         "sglang.srt.runtime_context.get_parallel",
@@ -659,6 +659,115 @@ def test_model_disable_reasons_gpu():
             "requires TP 8" in r
             for r in draft._model_disable_reasons(_make_fake_model(dev), cfg, {})
         )
+
+
+def _attention(qkv, seen, **changes):
+    def attention(q, k, v, forward_batch, **kwargs):
+        seen.update(q=q, k=k, v=v, attention=kwargs)
+        return q
+
+    attn = SimpleNamespace(
+        qkv_proj=lambda hidden: (qkv, None),
+        use_table_qk_norm_rope=True,
+        q_size=dpm.KO,
+        kv_size=128,
+        q_norm=SimpleNamespace(weight=None, variance_epsilon=dpm.EPS),
+        k_norm=SimpleNamespace(weight=None),
+        rotary_emb=SimpleNamespace(cos_sin_cache=torch.zeros(4, 64)),
+        num_heads=12,
+        num_kv_heads=2,
+        head_dim=64,
+        v_scale=None,
+        save_kv_cache=True,
+        attn=attention,
+    )
+    attn.__dict__.update(changes)
+    return attn
+
+
+def _run_attention_prefix(attn, qkv, seen, *, on=True, dtype=torch.float8_e4m3fn):
+    """One prefix, both norm launches and the attention backend replaced; the backend's buffers."""
+    buffers = None
+    if dtype is not None:
+        buffers = (*(torch.zeros(16, 2, 64, dtype=dtype) for _ in "kv"), torch.arange(7))
+    backend = SimpleNamespace(get_fused_kv_write_buffers=lambda attn, batch: buffers)
+    resolve = SimpleNamespace(resolve=lambda mode: backend)
+
+    def launch(name):
+        return lambda given, *args, **kwargs: seen.update({name: kwargs, "qkv": given})
+
+    with (
+        patch.object(draft, "KV_STORE", on),
+        patch.object(draft.draft_qkv, "norm_rope_store", launch("one")),
+        patch(
+            "sglang.kernels.ops.attention.table_qk_norm_rope.table_qk_norm_rope_",
+            launch("sglang"),
+        ),
+        patch(
+            "sglang.srt.model_executor.forward_context.get_attn_backend",
+            lambda: resolve,
+        ),
+    ):
+        _, stored = draft._attn_pre_o_proj(attn, None, None, SimpleNamespace(forward_mode=None))
+    assert seen["qkv"] is qkv
+    return stored, buffers
+
+
+def test_one_launch_stores_k_and_v_and_the_backend_does_not():
+    qkv, seen = torch.arange(7 * 1024).view(7, 1024).to(torch.bfloat16), {}
+    stored, buffers = _run_attention_prefix(_attention(qkv, seen), qkv, seen)
+    assert stored and "sglang" not in seen
+    assert all(seen["one"][n] is b for n, b in zip(("k_cache", "v_cache", "rows"), buffers))
+    assert seen["one"]["q_out"] is seen["q"]
+    # the attention reads the block's own K and V where the kernel left them
+    assert torch.equal(torch.cat([seen["k"], seen["v"]], 1), qkv[:, dpm.KO :])
+    assert seen["k"].untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr()
+    assert seen["attention"] == {"save_kv_cache": False}
+
+
+@pytest.mark.parametrize(
+    "setup, changes",
+    (
+        (dict(on=False), {}),
+        (dict(dtype=None), {}),
+        (dict(dtype=torch.bfloat16), {}),
+        ({}, dict(save_kv_cache=False)),
+        ({}, dict(v_scale=0.5)),
+        ({}, dict(num_heads=6)),
+        ({}, dict(rotary_emb=SimpleNamespace(cos_sin_cache=torch.zeros(4, 64).bfloat16()))),
+    ),
+)
+def test_otherwise_the_backend_stores_k_and_v(setup, changes):
+    qkv, seen = torch.zeros(7, 1024, dtype=torch.bfloat16), {}
+    attn = _attention(qkv, seen, **changes)
+    stored, _ = _run_attention_prefix(attn, qkv, seen, **setup)
+    assert not stored and "one" not in seen
+    assert all(a is b for a, b in zip(seen["sglang"]["kv_out"], (seen["k"], seen["v"])))
+    assert seen["attention"] == ({} if attn.save_kv_cache else {"save_kv_cache": False})
+
+
+def test_kv_stores_are_reported_once_every_size_is_captured(caplog):
+    """The last configured size prints the line, with each size's own count: a fallback shows."""
+    from sglang.kernels.plugin_kernels.amd.spec import ShapeKey
+
+    wrapped = object.__new__(draft._Draft)
+    wrapped.runner = SimpleNamespace(widths=frozenset({7, 14, 28}))
+    wrapped._layers = (None,) * 5
+    wrapped._reported_keys, wrapped._kv_stores = set(), {}
+    wrapped._all_captured = False
+    key = lambda size: ShapeKey("target_verify", size, 7)  # noqa: E731
+    lines = lambda: [r.getMessage() for r in caplog.records if "every draft" in r.getMessage()]  # noqa: E731
+    with caplog.at_level("INFO", logger=draft.logger.name):
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            wrapped._report_capture(key(1), 5)  # a warm-up run is no captured graph
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            wrapped._report_capture(key(4), 5)
+            wrapped._report_capture(key(2), 0)
+            assert not lines()
+            wrapped._report_capture(key(1), 5)
+            wrapped._report_capture(key(1), 5)
+    (line,) = lines()
+    assert line.endswith("of 5 layers, the norm kernel stores K and V in (by batch size) {1: 5, 2: 0, 4: 5}")
 
 
 def test_fault_injection_does_not_reuse_the_serving_kernel():
@@ -920,7 +1029,7 @@ def test_build_votes_and_draft_forward_routing():
 
     def _fake_attn_prefix(attn, pos, h, fb):
         grad_enabled.append(torch.is_grad_enabled())
-        return torch.zeros((h.shape[0], dpm.KO), dtype=torch.bfloat16, device=dev)
+        return torch.zeros((h.shape[0], dpm.KO), dtype=torch.bfloat16, device=dev), True
 
     with (
         patch.object(draft, "_attn_pre_o_proj", side_effect=_fake_attn_prefix),
@@ -956,8 +1065,10 @@ def test_build_votes_and_draft_forward_routing():
             (model.input_adapter, torch.bfloat16, False),
             (model.output_adapter, torch.bfloat16, False),
         ] * 2
+        # No line for every graph yet: the runner's 14 rows are not captured.
         report.assert_called_once()
         assert report.call_args.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
+        assert wrapped._kv_stores == {1: draft.NUM_LAYERS}
     assert out.next_token_logits is None
     assert torch.all(out.hidden_states == 5.0)
 
