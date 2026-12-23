@@ -31,6 +31,7 @@ from sgl_amd_mono.common.ops import (
     wave_sum,
 )
 from sgl_amd_mono.common.plan import WAVES
+from sgl_amd_mono.common.sync import Agrees
 from sgl_amd_mono.kimi_k31.gfx950.stages.moe_front import _fine
 
 LOG2E = 1.4426950408889634
@@ -219,7 +220,8 @@ def attnres_row(
         got = c["poll"](
             [
                 (own or c["xs_own"], (src * m + row) * nv + t, 1) for src in range(8)
-            ]
+            ],
+            wave_agrees=Agrees.OWN_ADDRESS,
         )
         total = got[0][0].bitcast(fx.Float32)
         for src in range_constexpr(1, 8):

@@ -41,7 +41,7 @@ from sgl_amd_mono.common.ops import (
     wave_sum,
 )
 from sgl_amd_mono.common.plan import THREADS, WAVES
-from sgl_amd_mono.common.sync import SENT, _spin, publish, sent_ix
+from sgl_amd_mono.common.sync import Agrees, SENT, _spin, publish, sent_ix
 from sgl_amd_mono.kimi_k3 import MAX_BLOCKS, MAX_ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN, LOG2E, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.oproj import ar_ix
@@ -205,7 +205,7 @@ def _solve(c, t):
     _, n = scalars(nb)
     p0 = PARTS * n
     if tid < PARTS * n:
-        got = poll([(part, t * PARTS * n + tid, 1)])[0][0]
+        got = poll([(part, t * PARTS * n + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)[0][0]
         fx.ptr_store(got.bitcast(fx.Float32), red + tid)
     gpu.barrier()
     mark(c, 28)
@@ -325,7 +325,7 @@ def _take(c, own, ix, t, q, zero):
                 bad = bad | (v[e] == fx.Int32(SENT))
             return bad
 
-        v = _spin(load_all, pending)
+        v = _spin(load_all, pending, wave_agrees=Agrees.OWN_ADDRESS)
         acc = _f4([v[0], v[1]])
         for src in range_constexpr(1, TP):
             acc = [x + y for x, y in zip(acc, _f4([v[2 * src], v[2 * src + 1]]))]

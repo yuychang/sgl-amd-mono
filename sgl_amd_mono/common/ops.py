@@ -430,9 +430,10 @@ def peer_bases(peers, tp):
     return [load_ptr64(peers, p) for p in range(tp)]
 
 
-def sum_partials(poll, own, pair_of, tp):
-    """Poll the ``tp`` ranks' bf16 pair partials and sum them in fp32 in rank order."""
-    ws = poll([(own, pair_of(src), 1) for src in range(tp)])
+def sum_partials(poll, own, pair_of, tp, **how):
+    """Poll the ``tp`` ranks' bf16 pair partials and sum them in fp32 in rank order.
+    ``how``: ``poll``'s own keywords."""
+    ws = poll([(own, pair_of(src), 1) for src in range(tp)], **how)
     acc0, acc1 = bf2_f32(ws[0][0])
     for src in range_constexpr(1, tp):
         lo, hi = bf2_f32(ws[src][0])

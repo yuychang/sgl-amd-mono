@@ -48,7 +48,7 @@ from sgl_amd_mono.common.ops import (
     uniform,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import _spin
+from sgl_amd_mono.common.sync import Agrees, _spin
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 
 SOURCES = kernel_sources(__name__)
@@ -129,7 +129,7 @@ def _poll_quad(base, at, tag, cm):
             bo.buffer_load(rsrc(base), at * 4, vec_width=4, dtype=T.i32, cache_modifier=cm)
         )
 
-    return _spin(load, lambda v: v[3] != tag)
+    return _spin(load, lambda v: v[3] != tag, wave_agrees=Agrees.OWN_ADDRESS)
 
 
 def _philox(k0, k1, c0, c1, c2, c3):

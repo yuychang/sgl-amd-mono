@@ -49,7 +49,7 @@ from flydsl.expr.typing import Int32, Int64, T
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import KernArgs, fresh, ld_i32, sfresh64, sload64, uniform
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
+from sgl_amd_mono.common.sync import Agrees, Mailbox, preg, shift, sreg
 from sgl_amd_mono.kimi_k3.gfx950 import kda_layer as one
 from sgl_amd_mono.kimi_k3.gfx950 import layer as k2
 from sgl_amd_mono.kimi_k3.gfx950.attention import kda
@@ -146,7 +146,7 @@ def _sfresh(v):
 def _stream_in(c, bid):
     """``hold``: until slice ``bid`` % NA has summed the stream (token 0's prefix pair in PART)."""
     if c["tid"] == 0:
-        c["poll"]([(c["part"], ((bid % NA) * c["S"] * c["NS"] + c["NB"]) * 2, 1)])
+        c["poll"]([(c["part"], ((bid % NA) * c["S"] * c["NS"] + c["NB"]) * 2, 1)], wave_agrees=Agrees.ONE_LANE)
     gpu.barrier()
 
 

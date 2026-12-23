@@ -44,7 +44,7 @@ from sgl_amd_mono.common.ops import (
     xshfl,
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS
-from sgl_amd_mono.common.sync import _spin
+from sgl_amd_mono.common.sync import Agrees, _spin
 from sgl_amd_mono.kimi_k3.gfx950.attention.kda import ld_f32
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 
@@ -412,7 +412,7 @@ def route_row(
     nt = gathered_tiles(bn)
     band = row // rbf
     if tid < TP * nt:
-        c["poll"]([(c["fgf_own"], ((tid // nt) * nbf + band) * nt + tid % nt, 1)])
+        c["poll"]([(c["fgf_own"], ((tid // nt) * nbf + band) * nt + tid % nt, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     _fine(c, "r flags")
     lg = rsrc(c["lgat_own"].value)
@@ -807,12 +807,12 @@ def route_group(
     bs, pk0 = _topk_pre(lane, bias)
     # 1. a top-k wave: the counts zeroed, its row's router tiles in from every rank; a copy wave: every gathered tile
     if is_k & (lane == 0):
-        c["poll"]([(emark, 0, 1)])
+        c["poll"]([(emark, 0, 1)], wave_agrees=Agrees.ONE_LANE)
     if is_k & (lane < TP * ntr):
-        c["poll"]([(c["fgf_own"], ((lane // ntr) * nbf + band) * nt + lane % ntr, 1)])
+        c["poll"]([(c["fgf_own"], ((lane // ntr) * nbf + band) * nt + lane % ntr, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     if const_expr(nth == nt):
         if is_c & (lane < TP * nt):
-            c["poll"]([(c["fgf_own"], ((lane // nt) * nbf + band) * nt + lane % nt, 1)])
+            c["poll"]([(c["fgf_own"], ((lane // nt) * nbf + band) * nt + lane % nt, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     else:
         if is_c & (lane < TP * nth):
             fb = ((lane // nth) * nbf + band) * nt
@@ -820,7 +820,8 @@ def route_group(
                 [
                     (c["fgf_own"], fb + fx.min(2 * (lane % nth) + k, nt - 1), 1)
                     for k in range(2)
-                ]
+                ],
+                wave_agrees=Agrees.OWN_ADDRESS,
             )
     # 2. copy waves: the row's latent -> the experts' input, its MoE output row zeroed, its logits out
     if is_c:
@@ -910,7 +911,7 @@ def route_group(
     coll.issued(c)
     # 4. every row's counts in
     if tid < m:
-        c["poll"]([(rmark, tid, 1)])
+        c["poll"]([(rmark, tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     _fine(c, "s spin")
     # 5. pairs -> blocks an expert -> blocks before it (every group makes the scan: experts tid and THREADS + tid,
@@ -979,7 +980,7 @@ def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark, t0=None):
     t0 = S0 // bn if t0 is None else t0
     band = row // rbf
     if tid < tnf - t0:
-        c["poll"]([(smark, band * tnf + t0 + tid, 1)])
+        c["poll"]([(smark, band * tnf + t0 + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     _fine(c, "u flags")
     for u in range(tid, SI // 4, THREADS):
@@ -1085,7 +1086,7 @@ def sort_rows(
         )
         old = fx.llvm.atomic_add(lptr, fx.Int32(1), syncscope="agent")
         target = (old + 1) * m
-        _spin(lambda: ld_i32(cnt, cnt_word, CM_DEV), lambda v: (v - target) < 0)
+        _spin(lambda: ld_i32(cnt, cnt_word, CM_DEV), lambda v: (v - target) < 0, wave_agrees=Agrees.ONE_LANE)
     gpu.barrier()
     _fine(c, "s spin")
     # 2. this launch's ids / weights, all at once
@@ -1245,7 +1246,7 @@ def place_codes(c, tid, h, m, sbuf, lay, srtmk):
     span = SORT_HELPERS * THREADS
     rounds = (n + span - 1) // span  # static
     if tid == 0:
-        c["poll"]([(srtmk, 0, 1)])
+        c["poll"]([(srtmk, 0, 1)], wave_agrees=Agrees.ONE_LANE)
     gpu.barrier()
     items, ds, words = [], [], []
     for k in range_constexpr(rounds):
