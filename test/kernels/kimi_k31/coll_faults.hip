@@ -12,12 +12,9 @@ enum Fault : int {
   kNoRearm = 2,       // the buffer of the last round is never reset
   kWrongRearm = 4,    // the next round's buffer is reset instead
   kLostStore = 8,     // one lane stores nothing, once armed
-  kLateStore = 16,    // that lane stores 2 ms late
+  kLateStore = 16,    // that lane stores 10 ms late, past the polls without a clock
   kTornStore = 32,    // a pack goes out as two stores with a pause between them
   kFirstWord = 64,    // a pack counts as arrived with its first word
-  kEarlyFlag = 128,   // pull: the flag goes ahead of the data
-  kOneParity = 256,   // pull: one export buffer for all launches
-  kLostFlag = 512,    // pull: one flag is never raised, once armed
 };
 
 // words: [0] armed, then a pause in clock ticks for each (block, place)
@@ -31,8 +28,6 @@ struct Test {
   static constexpr bool kCanonical = !(kFault & kRawData);
   static constexpr int kRearm = kFault & kNoRearm ? 0 : kFault & kWrongRearm ? 1 : 2;
   static constexpr bool kFirstWordOnly = (kFault & kFirstWord) != 0;
-  static constexpr bool kFlagFirst = (kFault & kEarlyFlag) != 0;
-  static constexpr int kParities = kFault & kOneParity ? 1 : 2;
 
   static __device__ __forceinline__ void spin(uint64_t ticks) {
     const uint64_t start = __builtin_amdgcn_s_memrealtime();
@@ -50,7 +45,7 @@ struct Test {
       if (chosen(a)) return;
     }
     if constexpr ((kFault & kLateStore) != 0) {
-      if (chosen(a)) spin(200000);
+      if (chosen(a)) spin(1000000);
     }
     if constexpr ((kFault & kTornStore) != 0) {
       uint64_t* words = reinterpret_cast<uint64_t*>(dst);
@@ -60,9 +55,6 @@ struct Test {
     } else {
       __builtin_nontemporal_store(v, dst);
     }
-  }
-  static __device__ __forceinline__ bool flag_lost(const Args& a) {
-    return (kFault & kLostFlag) && blockIdx.x == 0 && threadIdx.x / coll::kWave == 3 && a.words[0] != 0;
   }
 };
 
@@ -93,31 +85,14 @@ void sum(
   });
 }
 
-void push(
+void gather(
     const at::Tensor& x, const at::Tensor& y, const at::Tensor& inboxes, const at::Tensor& rounds, int64_t part_max,
     int64_t rank, int64_t deadline, const at::Tensor& words, int64_t fault) {
   with_words(words, [&](const int32_t* w) {
     switch (fault) {
-      case kNone: return coll::push<Test<kNone>>(x, y, inboxes, rounds, part_max, rank, deadline, {w});
-      case kNoRearm: return coll::push<Test<kNoRearm>>(x, y, inboxes, rounds, part_max, rank, deadline, {w});
-      default: TORCH_CHECK(false, "no such fault: ", fault);
-    }
-  });
-}
-
-void pull(
-    const at::Tensor& x, const at::Tensor& y, const at::Tensor& exports, const at::Tensor& flags,
-    const at::Tensor& epochs, int64_t part_max, int64_t rank, int64_t deadline, const at::Tensor& words,
-    int64_t fault) {
-  with_words(words, [&](const int32_t* w) {
-    switch (fault) {
-#define CASE(F) \
-  case F: return coll::pull<Test<F>>(x, y, exports, flags, epochs, part_max, rank, deadline, {w})
-      CASE(kNone);
-      CASE(kEarlyFlag);
-      CASE(kOneParity);
-      CASE(kLostFlag);
-#undef CASE
+      case kNone: return coll::gather<Test<kNone>>(x, y, inboxes, rounds, part_max, rank, deadline, {w});
+      case kNoRearm: return coll::gather<Test<kNoRearm>>(x, y, inboxes, rounds, part_max, rank, deadline, {w});
+      case kLostStore: return coll::gather<Test<kLostStore>>(x, y, inboxes, rounds, part_max, rank, deadline, {w});
       default: TORCH_CHECK(false, "no such fault: ", fault);
     }
   });
@@ -138,7 +113,6 @@ void stall(const at::Tensor& ticks, int64_t i) {
 
 DCP8_LIBRARY(TORCH_EXTENSION_NAME, m) {
   m.def("sum", sum);
-  m.def("push", push);
-  m.def("pull", pull);
+  m.def("gather", gather);
   m.def("stall", stall);
 }

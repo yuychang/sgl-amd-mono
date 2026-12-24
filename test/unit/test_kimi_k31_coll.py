@@ -25,7 +25,7 @@ def built(monkeypatch):
             self.addresses = torch.arange(8)
 
     launches = SimpleNamespace(
-        **{n: (lambda *a, n=n: ran.append((n, a))) for n in ("sum", "push", "pull")}
+        **{n: (lambda *a, n=n: ran.append((n, a))) for n in ("sum", "gather")}
     )
     monkeypatch.setattr(peer, "PeerBuffer", Memory)
     monkeypatch.setattr(coll, "ops", lambda: order.append("build") or launches)
@@ -37,9 +37,8 @@ def built(monkeypatch):
 
 def test_no_rank_starts_before_every_inbox_is_unset(built):
     assert built.order[-2:] == ["filled", "met"]
-    for inbox in (built.it.sums, built.it.pushed):
+    for inbox in (built.it.sums, built.it.gathers):
         assert (inbox.memory.bytes == 255).all()
-    assert not built.it.pulled.flags.bytes.any()
 
 
 def test_the_memory_holds_the_widest_step(built):
@@ -48,14 +47,16 @@ def test_the_memory_holds_the_widest_step(built):
         assert it.all_reduce(torch.zeros(36, cols, dtype=BF)).shape == (36, cols)
     for cols in (896, 20480):
         assert it.all_gather(torch.zeros(36, cols, dtype=BF)).shape == (36, 8 * cols)
-    assert [name for name, _ in built.ran] == ["sum"] * 3 + ["push", "pull"]
-    # a round counter for each wave of positions, in whole waves
-    assert (
-        it.sums.positions % 64 == 0 and it.sums.rounds.numel() * 64 == it.sums.positions
-    )
-    assert it.sums.positions * 8 * 8 >= 36 * 10752
-    # one stride for every width, or the buffers of two widths overlap
-    assert {a[4] for n, a in built.ran if n == "sum"} == {it.sums.positions}
+    assert [name for name, _ in built.ran] == ["sum"] * 3 + ["gather"] * 2
+    for name, inbox, packs in (
+        ("sum", it.sums, 36 * 10752 // 64),
+        ("gather", it.gathers, 36 * 20480 // 8),
+    ):
+        # a round counter for each wave of positions, in whole waves
+        assert inbox.positions >= packs and inbox.positions % 64 == 0
+        assert inbox.rounds.numel() * 64 == inbox.positions
+        # one stride for every width, or the buffers of two widths overlap
+        assert {a[4] for n, a in built.ran if n == name} == {inbox.positions}
     assert all(args[-1] == 200_000_000 and args[-2] == 3 for _, args in built.ran)
 
 

@@ -4,7 +4,7 @@
 // sum_kernel is aiter's lamportAllReduceTwoShotWaveSplit (https://github.com/ROCm/aiter at 014f81208, MIT License,
 // Copyright (C) 2024-2026, Advanced Micro Devices, Inc.: csrc/include/custom_all_reduce.cuh) with a deadline in its waits.
 //
-// sum, push: data are their own signal. A rank stores 16-byte packs into its peers' inboxes (uncached memory) and polls
+// Data are their own signal. A rank stores 16-byte packs into its peers' inboxes (uncached memory) and polls
 // its own. An inbox starts as all ones; real data never holds the half-word 0xffff (canonical), so a pack has arrived
 // once none of its half-words is 0xffff, in whatever pieces it lands.
 // Rounds: a block counts its launches, and round c uses buffer c % 3 and re-arms the buffer of round c - 1. No rank ends
@@ -13,12 +13,7 @@
 // the same kWave positions in every launch and re-arms all of them, so launches of different sizes share an inbox.
 // A block waits only for the blocks of its own index on the other ranks, so a launch may have more blocks than fit.
 //
-// pull: a rank copies its slice to its export buffer, waits until the stores are acknowledged, raises a flag at every
-// peer, and reads theirs behind their flags. The grid is fixed, so all blocks count alike and the launch has one parity.
-// Behind a flag a stale line would pass for data, so the copies go at system scope. The other two poll for the data
-// themselves, with loads that would never end if a cache could serve them.
-//
-// The launches on one inbox or export must come in one order, the same on every rank: one stream.
+// The launches on one inbox must come in one order, the same on every rank: one stream.
 #pragma once
 
 #include "device.h"
@@ -31,9 +26,7 @@ inline constexpr int kWave = 64;
 inline constexpr int kThreads = kWorld * kWave;
 inline constexpr int kRounds = 3;
 inline constexpr int kHalves = 8;  // bf16 in a pack
-inline constexpr int kPullBlocks = 256;
-inline constexpr int kPullAhead = 4;  // packs a lane has in flight
-inline constexpr int kCheckPolls = 64;
+inline constexpr int kPolls = 4096;  // between two looks at the clock: a few ms
 
 using pack = uint32_t __attribute__((__vector_size__(16)));
 
@@ -43,11 +36,8 @@ struct Serve {
   static constexpr bool kCanonical = true;       // rewrite 0xffff before a store
   static constexpr int kRearm = 2;               // the buffer re-armed is round + kRearm; 0: none
   static constexpr bool kFirstWordOnly = false;  // a pack counts as arrived with its first word
-  static constexpr bool kFlagFirst = false;      // pull: the flag goes ahead of the data
-  static constexpr int kParities = 2;            // pull: copies of the export buffer
   static __device__ __forceinline__ void pause(const Args&, int) {}
   static __device__ __forceinline__ void put(const Args&, pack* dst, pack v) { __builtin_nontemporal_store(v, dst); }
-  static __device__ __forceinline__ bool flag_lost(const Args&) { return false; }
 };
 
 template <class Test>
@@ -60,21 +50,6 @@ struct Push {
   int64_t part_max;               // positions a rank has in an inbox
   int32_t part;                   // packs a rank sends to a peer
   int32_t row;                    // packs of a rank's slice in a row (gathers)
-  int32_t rank;
-  typename Test::Args test;
-};
-
-template <class Test>
-struct Pull {
-  const pack* __restrict__ x;
-  pack* __restrict__ y;
-  pack* exports[kWorld];  // [kParities][part_max]
-  uint32_t* flags[kWorld];  // [kWorld source ranks][kPullBlocks]
-  int32_t* __restrict__ epochs;  // [kPullBlocks], rank-local
-  uint64_t deadline;
-  int64_t part_max;
-  int32_t part;
-  int32_t row;
   int32_t rank;
   typename Test::Args test;
 };
@@ -95,28 +70,28 @@ DCP8_DEVICE pack canonical(pack v) {
   return v;
 }
 
-DCP8_DEVICE void trap_after(uint32_t polls, uint64_t& start, uint64_t deadline) {
-  if (polls % kCheckPolls != 0) return;
-  const uint64_t now = __builtin_amdgcn_s_memrealtime();
-  if (start == 0) {
-    start = now;
-  } else if (now - start > deadline) {
-    __builtin_trap();
+// kPolls polls of a slot: whether its pack arrived. A count and no branch in the loop: with the clock in here a sum took
+// 0.3-1.6 us longer.
+template <class Test>
+DCP8_DEVICE bool arrives(const pack* slot, pack& v) {
+  for (int i = 0; i < kPolls; ++i) {
+    asm volatile("" ::: "memory");  // or the load leaves the loop
+    v = __builtin_nontemporal_load(slot);
+    uint32_t wait = unset(v[0]);
+    if constexpr (!Test::kFirstWordOnly) wait |= unset(v[1]) | unset(v[2]) | unset(v[3]);
+    if (wait == 0) return true;
   }
+  return false;
 }
 
 template <class Test>
 DCP8_DEVICE pack poll(const pack* slot, uint64_t deadline) {
-  uint64_t start = 0;
-  uint32_t polls = 0;
-  for (;;) {
-    asm volatile("" ::: "memory");  // or the load leaves the loop
-    const pack v = __builtin_nontemporal_load(slot);
-    uint32_t wait = unset(v[0]);
-    if constexpr (!Test::kFirstWordOnly) wait |= unset(v[1]) | unset(v[2]) | unset(v[3]);
-    if (wait == 0) return v;
-    trap_after(++polls, start, deadline);
-  }
+  pack v;
+  if (__builtin_expect(arrives<Test>(slot, v), 1)) return v;
+  const uint64_t start = __builtin_amdgcn_s_memrealtime();
+  while (!arrives<Test>(slot, v))
+    if (__builtin_amdgcn_s_memrealtime() - start > deadline) __builtin_trap();
+  return v;
 }
 
 DCP8_DEVICE float half(uint32_t w, int i) {
@@ -198,7 +173,7 @@ DCP8_DEVICE int64_t gathered(const P& p, int r, int pos) {
 
 // y [rows, kWorld * cols] := the ranks' x [rows, cols], side by side.
 template <class Test>
-__global__ __launch_bounds__(kThreads) void push_kernel(const Push<Test> p) {
+__global__ __launch_bounds__(kThreads) void gather_kernel(const Push<Test> p) {
   __shared__ uint32_t s_round;
   if (threadIdx.x == 0) s_round = p.rounds[blockIdx.x];
   __syncthreads();
@@ -223,75 +198,6 @@ __global__ __launch_bounds__(kThreads) void push_kernel(const Push<Test> p) {
     __builtin_nontemporal_store(ones, own + (round + Test::kRearm) % kRounds * buffer + peer * p.part_max + pos);
   }
   if (threadIdx.x == 0) p.rounds[blockIdx.x] = (round + 1) % kRounds;
-}
-
-template <class T>
-DCP8_DEVICE void store_sys(T* dst, T v) {
-  __hip_atomic_store(dst, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-
-template <class T>
-DCP8_DEVICE T load_sys(const T* src) {
-  return __hip_atomic_load(src, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-
-DCP8_DEVICE void store_sys(pack* dst, pack v) {
-  asm volatile("global_store_dwordx4 %0, %1, off sc0 sc1" : : "v"(dst), "v"(v) : "memory");
-}
-
-DCP8_DEVICE pack load_sys(const pack* src) {
-  pack v;
-  asm volatile("global_load_dwordx4 %0, %1, off sc0 sc1" : "=v"(v) : "v"(src) : "memory");
-  return v;
-}
-
-// Waits until this wave's loads and stores are done, those in asm too, which the compiler does not see.
-DCP8_DEVICE void wait_memory() {
-  asm volatile("" ::: "memory");
-  __builtin_amdgcn_s_waitcnt(0x0f70);  // vmcnt(0), other counters untouched
-  asm volatile("" ::: "memory");
-}
-
-// The same gather, for slices that would cost more to store seven times than to read once from each peer.
-template <class Test>
-__global__ __launch_bounds__(kThreads) void pull_kernel(const Pull<Test> p) {
-  const int bid = blockIdx.x;
-  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave), lane = threadIdx.x % kWave;
-  const int peer = (p.rank + wave) % kWorld;
-  constexpr int kStride = kPullBlocks * kWave;
-  const uint32_t flag = dcp8::next_flag(p.epochs[bid]);
-  const int64_t half_of = flag % Test::kParities * p.part_max;
-  pack* const mine = p.exports[p.rank] + half_of;
-  const auto raise = [&] {
-    if (lane == 0 && !Test::flag_lost(p.test)) store_sys(p.flags[peer] + p.rank * kPullBlocks + bid, flag);
-  };
-  if constexpr (Test::kFlagFirst) raise();
-  Test::pause(p.test, 0);
-  for (int at = bid * kWave + lane + wave * kStride; at < p.part; at += kWorld * kStride)
-    store_sys(mine + at, p.x[at]);
-  wait_memory();
-  __syncthreads();
-  if constexpr (!Test::kFlagFirst) raise();
-
-  if (lane == 0 && wave != 0) {
-    uint64_t start = 0;
-    uint32_t polls = 0;
-    while (static_cast<int32_t>(load_sys(p.flags[p.rank] + peer * kPullBlocks + bid) - flag) < 0)
-      trap_after(++polls, start, p.deadline);
-  }
-  asm volatile("" ::: "memory");
-  Test::pause(p.test, 1);
-  const pack* const theirs = wave == 0 ? p.x : p.exports[peer] + half_of;
-  for (int at = bid * kWave + lane; at < p.part; at += kPullAhead * kStride) {
-    pack v[kPullAhead];
-#pragma unroll
-    for (int i = 0; i < kPullAhead; ++i) v[i] = load_sys(theirs + min(at + i * kStride, p.part - 1));
-    wait_memory();
-#pragma unroll
-    for (int i = 0; i < kPullAhead; ++i)
-      if (at + i * kStride < p.part) p.y[gathered(p, peer, at + i * kStride)] = v[i];
-  }
-  if (threadIdx.x == 0) p.epochs[bid] = static_cast<int32_t>(flag);
 }
 
 // ---- host
@@ -349,38 +255,14 @@ inline void expect_gather(const at::Tensor& x, const at::Tensor& y) {
 }
 
 template <class Test>
-void push(
+void gather(
     const at::Tensor& x, const at::Tensor& y, const at::Tensor& inboxes, const at::Tensor& rounds, int64_t part_max,
     int64_t rank, int64_t deadline, typename Test::Args test = {}) {
   expect_gather(x, y);
   Push<Test> p = push_params<Test>(x, y, inboxes, rounds, part_max, packs(x), rank, deadline);
   p.row = static_cast<int32_t>(x.size(1) / kHalves);
   p.test = test;
-  dcp8::launch(push_kernel<Test>, (p.part + kWave - 1) / kWave, kThreads, p);
-}
-
-template <class Test>
-void pull(
-    const at::Tensor& x, const at::Tensor& y, const at::Tensor& exports, const at::Tensor& flags,
-    const at::Tensor& epochs, int64_t part_max, int64_t rank, int64_t deadline, typename Test::Args test = {}) {
-  expect_gather(x, y);
-  TORCH_CHECK(rank >= 0 && rank < kWorld, "rank ", rank);
-  TORCH_CHECK(packs(x) > 0 && packs(x) <= part_max, packs(x), " packs, the export buffer holds ", part_max);
-  TORCH_CHECK(deadline > 0, "deadline ", deadline);
-  dcp8::expect(epochs, at::kInt, {kPullBlocks}, "epochs");
-  Pull<Test> p{};
-  p.x = static_cast<const pack*>(x.data_ptr());
-  p.y = static_cast<pack*>(y.data_ptr());
-  dcp8::read_addresses(exports, p.exports, "exports");
-  dcp8::read_addresses(flags, p.flags, "flags");
-  p.epochs = static_cast<int32_t*>(epochs.data_ptr());
-  p.deadline = static_cast<uint64_t>(deadline);
-  p.part_max = part_max;
-  p.part = static_cast<int32_t>(packs(x));
-  p.row = static_cast<int32_t>(x.size(1) / kHalves);
-  p.rank = static_cast<int32_t>(rank);
-  p.test = test;
-  dcp8::launch(pull_kernel<Test>, kPullBlocks, kThreads, p);
+  dcp8::launch(gather_kernel<Test>, (p.part + kWave - 1) / kWave, kThreads, p);
 }
 
 }  // namespace coll
