@@ -120,20 +120,27 @@ def test_block_write_launch_gathers_its_bank_row(monkeypatch) -> None:
     assert capture(pk, set()) is False
 
 
-def test_front_weights_wait_in_registers_only_on_tiles_they_fit() -> None:
-    """OPT_FRONT_REG's stage takes tasks of 28 MFMAs a wave on tiles of whole 16-column waves; its x leaves room for
-    the CTA's other 3 KB in every bucket it is on for."""
+def test_front_weights_wait_in_registers_only_where_the_front_has_its_own_ctas() -> None:
+    """OPT_FRONT_REG's stage takes tasks of 28 MFMAs a wave on tiles of whole 16-column waves, in the buckets whose
+    front runs on CTAs without a row of the seam; its x leaves room for the CTA's other 3 KB in each of them."""
+    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
     from sgl_amd_mono.kimi_k31.gfx950.stages import front_reg
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 
     word = opt.WIDE_OPT | opt.OPT_FRONT_REG
-    on = set()
-    for L in wide.SUPPORTED_L:
+    on, off = set(), set()
+    for L in (6, 8):
         for b in wide.buckets(L):
-            bm, bn, _, _, ks = (int(v) for v in wide.cfg_rows(b, L, word)[3].split(":"))
-            router = mf.ROUTER_TILE.get(bm, (bn,))[0]
-            if b > bm or not front_reg.applies(7168 // ks, (bn, router)):
-                continue
-            on.add(b)
-            assert front_reg.lds_words(b, bm, 7168 // ks) * 4 <= 163840 - 3072, (b, L)
-    assert {16, 24, 32, 48, 66, 96} <= on and max(on) <= 128
+            gf, gs = (Gemm(*map(int, c.split(":"))) for c in wide.cfg_rows(b, L, word)[3:])
+            n_s = -(-b // gs.bm) * -(-7168 // gs.bn)
+            router = mf.tail_mode(word, b, "aux16", gf, mf.NF, n_s) == 3
+            rbn = mf.ROUTER_TILE[gf.bm][0] if router else gf.bn
+            tm, kt = -(-b // gf.bm), 7168 // gf.ks
+            n_f = tm * mf.front_tiles(gf.bn, rbn if router else None)["tnf"] * gf.ks
+            if front_reg.applies(b, tm, n_f, kt, (gf.bn, rbn)):
+                on.add(b)
+                assert front_reg.lds_words(b, gf.bm, kt) * 4 <= 163840 - 3072, (b, L)
+            else:
+                off.add(b)
+    assert {12, 16, 18, 24, 30, 32, 36, 48, 54, 66, 96} <= on and max(on) <= 96
+    assert {60, 64, 102, 126} <= off

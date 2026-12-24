@@ -15,7 +15,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import CM_NT, CM_SYS, mfma_bf16, rsrc
-from sgl_amd_mono.common.plan import THREADS, WAVES
+from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.kimi_k31.gfx950.stages import ip_reg
 
 KM = ip_reg.KM  # K an MFMA sums
@@ -23,9 +23,12 @@ XR = 7  # 16 B x pieces a thread loads of a row in one shot
 ONE_SHOT = 64  # rows whose x fits LDS at once; past them it streams through two buffers, as ``ip_reg.mma_stream``
 
 
-def applies(kt, bns):
-    """Whether a build whose front tasks take ``kt`` of K on tiles of ``bns`` columns can wait in registers."""
-    return kt == 128 * XR and all(b % 16 == 0 and b <= 16 * WAVES for b in bns)
+def applies(m, tm, n_f, kt, bns):
+    """Whether the ``n_f`` front tasks of a build of m rows (``tm`` row tiles, ``kt`` of K, tiles of ``bns`` columns)
+    wait in registers. They run on the last CTAs, the seam's rows on the first m: a CTA with both comes to its front
+    task once x is there, and all its weights would then be one wait where ``mma_tile`` streams them (5 us at 60 rows)."""
+    fits = kt == 128 * XR and all(b % 16 == 0 and b <= 16 * WAVES for b in bns)
+    return tm == 1 and fits and m + n_f <= BLOCKS
 
 
 def _rows(bm):

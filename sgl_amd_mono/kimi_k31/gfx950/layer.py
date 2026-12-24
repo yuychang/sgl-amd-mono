@@ -532,8 +532,7 @@ def kda_layer(
     # opt: the front's weights wait in registers for the MLP seam's x
     fr_regs = bool(
         opt & OPT_FRONT_REG
-        and tmf == 1
-        and front_reg.applies(ktf, (gf.bn, rbn) if router else (gf.bn,))
+        and front_reg.applies(m, tmf, n_f, ktf, (gf.bn, rbn) if router else (gf.bn,))
     )
     if fr_regs:
         opt_tag |= OPT_FRONT_REG

@@ -315,8 +315,7 @@ def dsa_post(
     # opt, as in the KDA layer launch: the front's weights wait in registers for the seam's x
     fr_regs = bool(
         opt & OPT_FRONT_REG
-        and tmf == 1
-        and front_reg.applies(ktf, (gf.bn, rbn) if router else (gf.bn,))
+        and front_reg.applies(m, tmf, n_f, ktf, (gf.bn, rbn) if router else (gf.bn,))
     )
     if fr_regs:
         opt_tag |= OPT_FRONT_REG
