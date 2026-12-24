@@ -55,7 +55,6 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
 )
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_FRONT_REG,
-    OPT_FRONT_TILED,
     OPT_GRAM_CACHE,
     OPT_HEAD_AHEAD,
     OPT_HEAD_SPLIT2,
@@ -536,9 +535,8 @@ def kda_layer(
         and tmf == 1
         and front_reg.applies(ktf, (gf.bn, rbn) if router else (gf.bn,))
     )
-    fr_tiled = fr_regs and bool(opt & OPT_FRONT_TILED)
     if fr_regs:
-        opt_tag |= OPT_FRONT_REG | (OPT_FRONT_TILED if fr_tiled else 0)
+        opt_tag |= OPT_FRONT_REG
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R
@@ -681,9 +679,7 @@ def kda_layer(
         m0 = fx.Int32(0)
         a6 = ka("wf", "cnt", "scratch")
         if const_expr(fr_regs):
-            ops = front_reg.load_w(
-                tid, a6.wf, H, nlim, n0, sk * ktf, ktf, wrow_f, fr_tiled
-            )
+            ops = front_reg.load_w(tid, a6.wf, H, nlim, n0, sk * ktf, ktf, wrow_f)
             # every wave's loads, and what its earlier tasks still owe a peer, are issued before a wave polls
             gpu.barrier()
         else:
@@ -1489,7 +1485,7 @@ def kda_layer(
                     a6 = ka("wf", "cnt", "scratch")
                     if const_expr(fr_regs):
                         ops = front_reg.load_w(
-                            tid, a6.wf, H, nf, n0, sk * ktf, ktf, wrow_f, fr_tiled
+                            tid, a6.wf, H, nf, n0, sk * ktf, ktf, wrow_f
                         )
                         gpu.barrier()  # as front_zone's
                     else:

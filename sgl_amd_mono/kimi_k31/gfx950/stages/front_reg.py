@@ -41,20 +41,13 @@ def lds_words(m, bm, kt):
     return 2 * rows * st
 
 
-def load_w(tid, w, k, n, n0, k0, kt, wrow, tiled):
-    """The wave's operands of columns n0 + 16 wave .. , K k0 .. k0 + kt; a wave past column n reads the last ones again.
-    ``tiled``: from ``wfmt.tile_bf16``'s copy of the buffer (an operand in one piece of 1 KB), else from its rows (16
-    pieces of 64 B)."""
+def load_w(tid, w, k, n, n0, k0, kt, wrow):
+    """The wave's operands of columns n0 + 16 wave .. , K k0 .. k0 + kt; a wave past column n reads the last ones again."""
     lane, wave = tid % 64, tid // 64
     row = fx.min(n0 + 16 * wave, n - 16)
     if const_expr(wrow is not None):
         row = wrow(row)
-    if const_expr(tiled):
-        base = (row // 16 * (k // KM) + k0 // KM) * 256 + lane * 4
-        step = 1024
-    else:
-        base = ((row + lane % 16) * k + k0 + lane // 16 * 8) // 2
-        step = KM * 2
+    base = ((row + lane % 16) * k + k0 + lane // 16 * 8) // 2
     r = rsrc(w)
     return [
         fx.Vector(
@@ -64,7 +57,7 @@ def load_w(tid, w, k, n, n0, k0, kt, wrow, tiled):
                 vec_width=4,
                 dtype=T.i32,
                 cache_modifier=CM_NT,
-                soffset_bytes=i * step,
+                soffset_bytes=i * KM * 2,
             )
         )
         for i in range(kt // KM)

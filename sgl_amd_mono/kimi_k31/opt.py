@@ -92,10 +92,8 @@ OPT_INP_FIT = 1 << 33
 OPT_EXPERTS = 1 << 34
 
 # the MoE front's weights read into registers between a CTA's o_proj task and the MLP seam's x (``stages.front_reg``):
-# builds whose front is one row tile on 8 K slices. Same MFMAs in the same order (kda_layer only). OPT_FRONT_TILED: the
-# launch's ``wf`` is then the buffer's ``wfmt.tile_bf16`` copy
+# builds whose front is one row tile on 8 K slices. Same MFMAs in the same order (kda_layer and dsa_post)
 OPT_FRONT_REG = 1 << 35
-OPT_FRONT_TILED = 1 << 36
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -130,5 +128,4 @@ OFF_OPT = (
     | OPT_INP_FIT
     | OPT_EXPERTS
     | OPT_FRONT_REG
-    | OPT_FRONT_TILED
 )
