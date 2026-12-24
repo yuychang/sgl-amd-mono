@@ -4,8 +4,9 @@
 //
 // A rank wins about 2048 / 8 keys, so of its candidates only those at or above the cut edge (kCutTarget to kCutCap of
 // them) decide the row. topk.h finds them in two steps, the 2048 first; here one histogram of the row finds the edge:
-// its bins are 2^kFineShift keys wide, a 512th of a factor of two in the score, counted down from the row's largest key.
-// The keys at or above the edge are all a row keeps and all it sends: no list, no search on it, no score read again.
+// kFineBins equal steps of the score from the row's largest to its smallest (of the score, not of its key's bits: in some
+// layers the edge is a negative score under a positive largest one). The keys at or above the edge are all a row keeps
+// and all it sends: no list, no search on it, no score read again.
 //
 // The winners are topk.h's, in another order: by their thread in the row, not in the list of 2048. Where the histogram has
 // no such edge, a withheld key could win, or the ties at the threshold are not all taken, the row takes topk.h's whole
@@ -17,7 +18,6 @@
 namespace dcp8 {
 namespace topk {
 
-inline constexpr int kFineShift = 14;
 inline constexpr int kFinePer = 4;
 inline constexpr int kFineBins = kFinePer * kThreads;
 static_assert(sizeof(Smem::hist) == kFineBins * sizeof(uint32_t), "the two radix histograms hold the fine one");
@@ -40,6 +40,11 @@ struct PublishedKeys {
   }
 };
 
+// The score of a key of RowKeys.
+DCP8_DEVICE float score_of(uint32_t k) {
+  return __uint_as_float((k & 0x80000000u) ? k ^ 0x80000000u : ~k);
+}
+
 // The row's keys at or above its cut edge -> this rank's half of the exchange with the header, and in LDS: lds.list the
 // keys, lds.out their indices in the row, both in thread order.
 template <class Keys>
@@ -47,8 +52,11 @@ DCP8_DEVICE void publish_ahead(Keys& keys, uint32_t* pub, LocalSmem<kLocalPer>& 
   const int tid = row_thread();
   Smem& sm = lds.sm;
   uint32_t* fine = &sm.hist[0][0];
-  const uint32_t high = wave_max(keys.hi);
-  if ((tid & 63) == 63) sm.wave_max[tid >> 6] = high;
+  const uint32_t high = wave_max(keys.hi), low = wave_min(keys.lo);
+  if ((tid & 63) == 63) {
+    sm.wave_max[tid >> 6] = high;
+    sm.wave_min[tid >> 6] = low;
+  }
 #pragma unroll
   for (int j = 0; j < kFinePer; ++j)
     fine[j * kThreads + tid] = 0;
@@ -58,9 +66,13 @@ DCP8_DEVICE void publish_ahead(Keys& keys, uint32_t* pub, LocalSmem<kLocalPer>& 
   }
   lds_barrier();
   const uint32_t top = first_lane(waves_max(sm.wave_max));
+  const float best = score_of(top), scale = kFineBins / (best - score_of(first_lane(waves_min(sm.wave_min))));
+  // Steps below the best score: rounded, but never less for a smaller key, so a bin holds neighbouring keys and equal
+  // scores share one. NaN, and every key of a row of one score or an infinite one, compares false: no edge, or withheld.
+  const auto depth = [&](uint32_t k) { return (best - score_of(k)) * scale; };
   keys.for_each([&](uint32_t k, int) {
-    const uint32_t d = (top - k) >> kFineShift;
-    if (d < static_cast<uint32_t>(kFineBins)) atomicAdd(&fine[d], 1u);
+    const float d = depth(k);
+    if (d < static_cast<float>(kFineBins)) atomicAdd(&fine[static_cast<uint32_t>(d)], 1u);
   });
   lds_barrier();
   uint32_t in_bin[kFinePer], mine = 0, above;
@@ -79,15 +91,22 @@ DCP8_DEVICE void publish_ahead(Keys& keys, uint32_t* pub, LocalSmem<kLocalPer>& 
     sm.pick[1] = n;
   }
   lds_barrier();
-  uint32_t count = first_lane(sm.pick[1]);
-  const uint32_t depth = (first_lane(sm.pick[0]) + 1u) << kFineShift;
-  if (depth > top) count = kCutCap + 1;
-  const uint32_t edge = top - depth + 1u;
+  const uint32_t count = first_lane(sm.pick[1]);
+  const float reach = static_cast<float>(first_lane(sm.pick[0]) + 1u);
+  uint32_t edge = 0;
 
   if (count <= static_cast<uint32_t>(kCutCap)) {
-    uint32_t ahead = 0, at;
-    keys.for_each([&](uint32_t k, int) { ahead += k >= edge; });
+    uint32_t ahead = 0, least = 0xFFFFFFFFu, at;
+    keys.for_each([&](uint32_t k, int) {
+      const bool in = depth(k) < reach;
+      ahead += in;
+      least = in ? min(least, k) : least;
+    });
+    least = wave_min(least);
+    if ((tid & 63) == 63) sm.wave_min[tid >> 6] = least;
     block_inclusive_scan(ahead, sm, &at);
+    // the smallest key kept: every one withheld is below it
+    edge = first_lane(waves_min(sm.wave_min));
     uint32_t* cut = pub + kTopK;
     keys.for_each([&](uint32_t k, int i) {
       if (k >= edge) {
@@ -179,7 +198,8 @@ gather_row_ahead(const Params& p, const LocalParams& q, int row, int nch, uint32
     RowKeys<kLocalPer> keys;
     keys.spill = lds.spill;
     keys.s = chunked ? q.chunk_scores + base : q.logits + row * q.stride;
-    keys.n = chunked ? nch * kTopK : q.lens[row];
+    // (the last chunk's list ends in -inf where the chunk has fewer than kTopK scores)
+    keys.n = chunked ? (nch - 1) * kTopK + min(q.lens[row] - (nch - 1) * (kLocalPer * kThreads), kTopK) : q.lens[row];
     keys.load();
     publish_ahead(keys, p.data[p.rank] + off, lds);
   }
