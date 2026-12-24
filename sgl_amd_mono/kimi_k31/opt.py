@@ -96,6 +96,15 @@ OPT_EXPERTS = 1 << 34
 # in the same order (kda_layer and dsa_post)
 OPT_FRONT_REG = 1 << 35
 
+# wide.py's tile configs at 65 .. 128 rows, where o_proj and the shared down take two 64-row tiles a column tile and so
+# read every weight byte twice: one row tile each (kda_layer and dsa_post)
+OPT_SDOWN_ONE = 1 << 37  # the shared down (wide.FIT_SDOWN_ONE): same sums
+# o_proj on two K slices, as at 33 .. 64 rows (wide.FIT_OPROJ_ONE). NOT the bytes of the launch without it: a row gets
+# those it has at 33 .. 64 rows, each slice's sum rounded to bf16 before the two are added
+OPT_OPROJ_ONE = 1 << 38
+# o_proj on one K slice still, its column tiles 32 wide (wide.FIT_OPROJ_COLS): same sums
+OPT_OPROJ_COLS = 1 << 39
+
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
 WIDE_OPT = (
@@ -129,4 +138,7 @@ OFF_OPT = (
     | OPT_INP_FIT
     | OPT_EXPERTS
     | OPT_FRONT_REG
+    | OPT_SDOWN_ONE
+    | OPT_OPROJ_ONE
+    | OPT_OPROJ_COLS
 )

@@ -249,6 +249,32 @@ def test_row_fit_tiles_keep_the_sums_and_the_task_counts() -> None:
             prev_hi = hi
 
 
+def test_one_row_tile_reads_each_weight_once() -> None:
+    """At 65 .. 128 rows OPT_SDOWN_ONE, OPT_OPROJ_ONE and OPT_OPROJ_COLS put their stage on one row tile and touch no
+    other. The first and the last keep the K slices, so the sums; OPT_OPROJ_ONE takes those of 33 .. 64 rows."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_OPROJ_COLS, OPT_OPROJ_ONE, OPT_SDOWN_ONE
+
+    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    small = Gemm(*(int(v) for v in wide._row_cfgs(64)[2].split(":")))
+    for bit, stage in ((OPT_OPROJ_ONE, 2), (OPT_OPROJ_COLS, 2), (OPT_SDOWN_ONE, 4)):
+        changed = set()
+        for b in range(wide.NARROW + 1, top + 1):
+            base, fit = wide._row_cfgs(b), wide._row_cfgs(b, bit)
+            if base == fit:
+                continue
+            changed.add(b)
+            assert not _over(b, 1, fit), b
+            assert [i for i in range(5) if base[i] != fit[i]] == [stage], (b, fit)
+            g0, g1 = (Gemm(*(int(v) for v in c.split(":"))) for c in (base[stage], fit[stage]))
+            assert -(-b // g0.bm) == 2 and -(-b // g1.bm) == 1, (b, fit)
+            assert g1.ks == (small.ks if bit == OPT_OPROJ_ONE else g0.ks), (b, fit)
+            assert g1.wm * g1.wn == 8 and g1.bm % (16 * g1.wm) == 0, (b, fit)
+            assert g1.bn % (16 * g1.wn) == 0 and g1.bm % (16 * g1.ks) == 0, (b, fit)
+            # tile_mma._shuffle's bf16 adds: whole 128-element runs a wave
+            assert g1.ks == 1 or g1.bm * g1.bn % (128 * 8) == 0, (b, fit)
+        assert changed == set(range(65, 129)), (bit, sorted(changed))
+
+
 def test_front_cols_tiles_keep_the_sums_and_fit_one_round() -> None:
     """OPT_FRONT_COLS only narrows the front's column tiles: the row tile and the K slices (so every element's
     sums) stay, every stage still fits one round, and the tile constraints hold."""

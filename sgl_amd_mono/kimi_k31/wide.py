@@ -243,6 +243,11 @@ FIT_FRONT_WIDE = ((129, 160, "160:64:2:4:4"), (161, 192, "192:64:4:2:4"))
 # OPT_INP_FIT (kimi_k31.opt): a 192-row tile's 4 x 2 waves make 3 x 4 MFMA units each and those of its last 48 rows none
 # up to 144 rows; a 160-row tile's 2 x 4 waves 5 x 2. The K slices as before.
 FIT_INP = ((129, 160, "160:128:2:4:4"),)
+# OPT_SDOWN_ONE, OPT_OPROJ_ONE, OPT_OPROJ_COLS (kimi_k31.opt): 65 .. 128 rows on one row tile. Two 64-row tiles read
+# 44 MB of o_proj weights a GPU for 22, and at 66 rows the second one has two rows
+FIT_SDOWN_ONE = ((65, 96, "96:64:2:4:1"), (97, 128, "128:64:2:4:1"))
+FIT_OPROJ_ONE = ((65, 96, "96:64:2:4:2"), (97, 128, "128:64:2:4:2"))
+FIT_OPROJ_COLS = ((65, 128, "128:32:4:2:1"),)
 
 
 def _row_override(
@@ -312,7 +317,10 @@ def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
         OPT_FRONT_COLS_SMALL,
         OPT_FRONT_FIT,
         OPT_INP_FIT,
+        OPT_OPROJ_COLS,
+        OPT_OPROJ_ONE,
         OPT_ROW_FIT,
+        OPT_SDOWN_ONE,
     )
 
     tuned_rows = next((k for k in _TUNED_ROW_KEYS if k >= b), _TUNED_ROW_KEYS[-1])
@@ -356,6 +364,12 @@ def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
         front = _row_override(b=b, ranges=FIT_FRONT_WIDE, default=front)
     if opt & OPT_INP_FIT:
         inp = _row_override(b=b, ranges=FIT_INP, default=inp)
+    if opt & OPT_OPROJ_COLS:
+        oproj = _row_override(b=b, ranges=FIT_OPROJ_COLS, default=oproj)
+    if opt & OPT_OPROJ_ONE:
+        oproj = _row_override(b=b, ranges=FIT_OPROJ_ONE, default=oproj)
+    if opt & OPT_SDOWN_ONE:
+        sdown = _row_override(b=b, ranges=FIT_SDOWN_ONE, default=sdown)
     return up, inp, oproj, front, sdown
 
 
