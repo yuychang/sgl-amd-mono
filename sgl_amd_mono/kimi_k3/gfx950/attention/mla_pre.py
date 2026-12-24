@@ -146,6 +146,31 @@ assert S2_IQ0 <= H_Q0  # no q_b group on a q CTA (the last to end stage 2)
 
 
 @dataclass(frozen=True)
+class Stage2:
+    """Stage 2's groups on the CTAs: ``n`` of them, wq_b's from ``iq0`` on. As above, but for the ``per_q`` groups of a
+    q CTA (from H_Q0 on, G_Q apart) and what that leaves for a second one on other stage-1 CTAs."""
+
+    n: int
+    iq0: int
+    per_q: int
+
+    @property
+    def second(self) -> int:
+        return H_Q0 + self.per_q * G_Q
+
+    @property
+    def second_g0(self) -> int:
+        return NCTA1 - 1 - (self.n - self.second)
+
+
+# every projection; and without q_b, which under DCP8 runs beside the index's top-k (kimi_k31/gfx950/dcp8/front.hip)
+S2_ALL = Stage2(n=S2, iq0=S2_IQ0, per_q=2)
+S2_INDEX = Stage2(n=IQ // ROWS, iq0=0, per_q=1)
+assert (S2_ALL.second, S2_ALL.second_g0) == (H_N1, H_N_G0)
+assert S2_INDEX.second < S2_INDEX.n and G_Q <= S2_INDEX.second_g0
+
+
+@dataclass(frozen=True)
 class MlaPreBuild:
     tokens: int  # S
     nblocks: int  # AttnRes block sources (the prefix is one more)
@@ -159,6 +184,12 @@ class MlaPreBuild:
     # stage 1 / 2's weights (w_qkv, w_g, w_k, w_p, w_qb, w_iq) in MFMA operand
     # tiles (wfmt.tile_bf16): a wave load reads one 1 KB piece; the same bits
     tiled: bool = False
+    # DCP8: no q_b (nor its absorb), and the normed q latent goes out for the launch that does run it
+    index_only: bool = False
+
+    @property
+    def stage2(self) -> Stage2:
+        return S2_INDEX if self.index_only else S2_ALL
 
 
 def scratch_layout(key: MlaPreBuild) -> dict:
@@ -288,19 +319,21 @@ def stage1(c, g, ops):
 def s2_loads(c, h):
     """Stage-2 group ``h``'s weights (q_b, then wq_b; past S2: the last group's)."""
     a = c["args"]
-    nbytes = (h < S2).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))  # past S2: no traffic
-    h = fx.min(h, S2 - 1)
-    w = (h < S2_IQ0).select(a["w_qb"], a["w_iq"])
-    r0 = (h < S2_IQ0).select(h, h - S2_IQ0)
+    n, iq0 = c["s2"].n, c["s2"].iq0
+    nbytes = (h < n).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))  # past them: no traffic
+    h = fx.min(h, n - 1)
+    w = (h < iq0).select(a["w_qb"], a["w_iq"])
+    r0 = (h < iq0).select(h, h - iq0)
     if const_expr(c["tiled"]):
         return tiled_loads(c, w, r0, QL, nbytes=nbytes)
     return gemv.loads(c["lane"], c["wave"], w, r0 * ROWS, QL, nbytes=nbytes)
 
 
 @flyc.jit
-def load_qlora(c):
+def load_qlora(c, out):
     """The 96 q groups' squares (rank order of groups) -> rstd a token, then the
-    normed q latent, bf16((x rstd) w) as aiter's fused_qk_rmsnorm, into LDS."""
+    normed q latent, bf16((x rstd) w) as aiter's fused_qk_rmsnorm, into LDS and,
+    with ``out``, to ``q_lora``."""
     s, tid, red = c["S"], c["tid"], c["red"]
     a = c["args"]
     n = G_Q * s
@@ -363,7 +396,7 @@ def load_qlora(c):
         quad = fx.Vector.from_elements(out, fx.Int32)
         if tid + THREADS * i < quads:
             fx.ptr_store(quad, c["xl"] + (t * xrow + k) // 2)
-            if const_expr(c["qlora_out"]):
+            if const_expr(out):
                 bo.buffer_store(quad, rsrc(a["q_lora"]), (t * QL + k) // 2)
     gpu.barrier()
 
@@ -376,31 +409,33 @@ def stage2(c, h, ops):
     acc = gemv.mfmas(lane, wave, c["xl"], QL + LDS_PAD, QL, s, ops)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
-    mine = (tid < ROWS * s) & (h < S2)
+    n, iq0 = c["s2"].n, c["s2"].iq0
+    mine = (tid < ROWS * s) & (h < n)
     r = tid % ROWS
     t = fx.min(tid // ROWS, s - 1)
     v = bf16_round(row_sum(red, r, t))
-    if mine & (h < S2_IQ0):
-        _st_bf(a["q"], t * QB + h * ROWS + r, v, CM_DEV if c["qn"] else 0)
-    if mine & (h >= S2_IQ0):
-        _st_bf(a["idx_q"], t * IQ + (h - S2_IQ0) * ROWS + r, v)
+    if const_expr(iq0 > 0):
+        if mine & (h < iq0):
+            _st_bf(a["q"], t * QB + h * ROWS + r, v, CM_DEV if c["qn"] else 0)
+    if mine & (h >= iq0):
+        _st_bf(a["idx_q"], t * IQ + (h - iq0) * ROWS + r, v)
     if const_expr(c["qn"]):
         # the group's rows out before its flag: stage 3 reads them from q
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
-        if (tid == 0) & (h < S2_IQ0):
+        if (tid == 0) & (h < iq0):
             c["put"](c["qrdy"], h, fx.Float32(1.0))
     gpu.barrier()
 
 
 @flyc.jit
-def stage2s(c, hs, ops):
-    """A CTA's stage 2: the normed q latent into LDS, then its groups ``hs``
-    (one past S2: none) against the weights ``ops`` issued for them."""
-    load_qlora(c)
+def stage2s(c, hs, ops, out=False):
+    """A CTA's stage 2: the normed q latent into LDS (``out``: and out), then its groups
+    ``hs`` (one past the last: none) against the weights ``ops`` issued for them."""
+    load_qlora(c, out)
     stamp(c["on"], c["tls"], c["tid"], 6)  # the normed q latent in LDS
     for i in range_constexpr(len(hs)):
-        if hs[i] < S2:
+        if hs[i] < c["s2"].n:
             stage2(c, hs[i], ops[i])
 
 
@@ -517,6 +552,8 @@ def build(key: MlaPreBuild):
     ns = key.nblocks + 1
     lay = scratch_layout(key)
     assert s * (HIDDEN + LDS_PAD) * 2 <= 136 * 1024 and s <= 8
+    assert not (key.index_only and key.qn), "the absorb needs q_b"
+    s2 = key.stage2
 
     @fx.struct
     class AttnLds:
@@ -541,6 +578,7 @@ def build(key: MlaPreBuild):
         f"k3_mono_mla_pre_s{s}_nb{key.nblocks}_w{int(key.write_idx >= 0)}_t{int(key.timeline)}"
         + ("_qn" if key.qn else "")
         + ("_ti" if key.tiled else "")
+        + ("_ix" if key.index_only else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -565,7 +603,7 @@ def build(key: MlaPreBuild):
             "lane": tid % 64, "wave": tid // 64, "delta": False, "debug": False,
             "eps": key.eps, "out_eps": key.out_eps, "q_eps": key.q_eps,
             "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False, "tiled": key.tiled,
-            "qlora_out": False, "qn": key.qn, "put": mb.put, "poll": mb.poll, "red": lds.red.ptr,
+            "s2": s2, "qn": key.qn, "put": mb.put, "poll": mb.poll, "red": lds.red.ptr,
             "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "xbuf": scratch + fx.Int64(lay["x"][0]),
             "lat": scratch + fx.Int64(lay["lat"][0]),
@@ -623,7 +661,7 @@ def build(key: MlaPreBuild):
                 load_x(c)
                 stage1(c, g0, ops)
                 stamp(on, tls, tid, 4)
-                hq = [H_Q0 + g0, H_Q0 + G_Q + g0]
+                hq = [H_Q0 + G_Q * i + g0 for i in range(s2.per_q)]
                 stage2s(c, hq, [s2_loads(c, h) for h in hq])
             if g0 >= G_Q:
                 # a kv / rope / gate / indexer group, and a stage-2 group's
@@ -635,10 +673,16 @@ def build(key: MlaPreBuild):
                 stamp(on, tls, tid, 4)
                 if bid == KV_CTA:
                     stage_kv(c)
-                hn = ((g0 >= H_N_G0) & (g0 < H_N_G0 + H_N)).select(
-                    H_N1 + g0 - H_N_G0, fx.Int32(S2)
+                hn = ((g0 >= s2.second_g0) & (g0 < NCTA1 - 1)).select(
+                    s2.second + g0 - s2.second_g0, fx.Int32(s2.n)
                 )
-                stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
+                if const_expr(key.index_only):
+                    if bid == KV_CTA:
+                        stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)], out=True)
+                    if bid != KV_CTA:
+                        stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
+                else:
+                    stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
         stamp(on, tls, tid, 5)
         stamp(on, tls, tid, 7)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
@@ -673,8 +717,9 @@ def mla_pre_launch(
     """Host launcher. ``w``: ares_nw, ares_qk, in_nw, w_qkv [2112, 7168], w_g
     [1536, 7168], w_k [128, 7168], w_p [32, 7168], w_qb [2304, 1536], w_iq
     [4096, 1536], q_nw [1536], kv_nw [512] (bf16, contiguous); ``out``: q,
-    latent, k_nope, gate, idx_q, idx_k, idx_w (and q_lora, unused here) as the
-    module docstring shapes them. ``prefix`` is read, not written, unless the
+    latent, k_nope, gate, idx_q, idx_k, idx_w (and q_lora, which only an
+    ``index_only`` build writes; it writes no q and reads no w_qb) as the module
+    docstring shapes them. ``prefix`` is read, not written, unless the
     layer is a block-write layer (its bank row)."""
     # A block-write layer stores its row at block write_idx; a bank without that
     # block puts the last token's row past the allocation.
@@ -686,6 +731,10 @@ def mla_pre_launch(
         "w_qkv": (LATW, HIDDEN), "w_g": (GATE, HIDDEN), "w_k": (IK, HIDDEN),
         "w_p": (IW, HIDDEN), "w_qb": (QB, QL), "w_iq": (IQ, QL),
     }  # fmt: skip
+    if key.index_only:
+        del shapes["w_qb"]
+        t = out["q_lora"]
+        assert tuple(t.shape) == (key.tokens, QL) and t.is_contiguous(), t.shape
     if key.qn:  # w_kc as [heads x kv_lora, nope] (K contiguous), qn [S, heads, kv_lora]
         shapes["w_kc"] = (NHQ * KV, QN)
         assert (
@@ -702,8 +751,8 @@ def mla_pre_launch(
         prefix.data_ptr(), blocks.data_ptr(), blocks.stride(0), blocks.stride(1),
         w["ares_nw"].data_ptr(), w["ares_qk"].data_ptr(), w["in_nw"].data_ptr(),
         w["w_qkv"].data_ptr(), w["w_g"].data_ptr(), w["w_k"].data_ptr(), w["w_p"].data_ptr(),
-        w["w_qb"].data_ptr(), w["w_iq"].data_ptr(), w["q_nw"].data_ptr(), w["kv_nw"].data_ptr(),
-        out["q"].data_ptr(), out["latent"].data_ptr(), out["k_nope"].data_ptr(),
+        ptr(w.get("w_qb")), w["w_iq"].data_ptr(), w["q_nw"].data_ptr(), w["kv_nw"].data_ptr(),
+        ptr(out.get("q")), out["latent"].data_ptr(), out["k_nope"].data_ptr(),
         ptr(out.get("q_lora")), out["gate"].data_ptr(), out["idx_q"].data_ptr(),
         out["idx_k"].data_ptr(), out["idx_w"].data_ptr(), ptr(w.get("w_kc")),
         ptr(out.get("qn")), scratch.data_ptr(), layer,
