@@ -47,6 +47,14 @@ DCP8_DEVICE uint32_t high_bits(uint32_t u, int shift) {
   return shift >= 32 ? 0u : (u >> shift);
 }
 
+// Waits for the acknowledgement of the wave's stores. __syncthreads() does not:
+// its fences have workgroup scope, for which gfx950 waits on LDS alone.
+DCP8_DEVICE void wait_stores() {
+  asm volatile("" ::: "memory");
+  __builtin_amdgcn_s_waitcnt(0x0f70);  // vmcnt(0), other counters untouched
+  asm volatile("" ::: "memory");
+}
+
 // Barrier for LDS hand-offs only: __syncthreads() would also drain outstanding global loads.
 DCP8_DEVICE void lds_barrier() {
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
