@@ -99,6 +99,12 @@ SPARSE_CORE = os.environ.get("SGLANG_AMD_MONO_K3_SPARSE_CORE", "0") == "1"
 # SGLANG_AMD_MONO_K3_DSA_CORE=1: both of the above as one launch (gfx950/attention/dsa_core.py), in
 # their place where they are on too. Off until it is served.
 DSA_CORE = os.environ.get("SGLANG_AMD_MONO_K3_DSA_CORE", "0") == "1"
+# SGLANG_AMD_MONO_K3_INDEX_ONE_STORE=1: the index select stores a leaf's staircase with one store a bin
+# (gfx950/attention/index_split.py), the same bits. Off until it is served.
+INDEX_ONE_STORE = os.environ.get("SGLANG_AMD_MONO_K3_INDEX_ONE_STORE", "0") == "1"
+# SGLANG_AMD_MONO_K3_MLA_PACK=1: at DCP1, the 8-row MLA front also does the launch SGLang runs behind it, the
+# FP4 index front with the KV store (gfx950/attention/mla_pack_host.py), the same bytes. Off until it is served.
+MLA_PACK = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PACK", "0") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
 # SGLANG_AMD_MONO_K3_TILED=0/1, default on at DCP1 only: the narrow launches read their bf16
@@ -244,6 +250,11 @@ SGLANG_READS = {
         "enable_flexkv",
         "disaggregation_decode_enable_offload_kvcache",
     ),
+    # where SGLang's FP4 index front stores, for the MLA front that does it (MLA_PACK)
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
+        "mono_front_targets",
+    ),
+    "srt/layers/attention/dsa/indexer_prologue_hip.py": ('"packed"',),
     # the attention stops here and the launch runs o_proj; both attention
     # classes expose it. The rest are what the forward and the checks read.
     "srt/models/kimi_k3.py": (
@@ -837,6 +848,8 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
             p.tp_rank,
         )
     built = _Built(model, runner, layers, batches)
+    if MLA_PACK:
+        built.mla_pack = _build_mla_pack(layers, runner)
     if FOUR_LAYERS:
         built.runs = runs
         logger.info(
@@ -852,6 +865,29 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     return built
 
 
+def _build_mla_pack(by_width: dict, runner):
+    """The packed MLA fronts of the 8-row launches, compiled, or None. Local: no rank waits for another."""
+    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pack_host as host
+    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
+
+    fronts = {i: p for i, p in by_width.get(MAX_ROWS, {}).items() if p.mla is not None}
+    keys = {i: host.pack_key(p.mla[0], p.module.self_attn.indexer) for i, p in fronts.items()}
+    if not keys or None in keys.values():
+        logger.warning("monokernel: SGLANG_AMD_MONO_K3_MLA_PACK: no packed MLA front for layers %s", sorted(i for i in keys if keys[i] is None))  # fmt: skip
+        return None
+    pack = host.MlaPack(keys, MAX_ROWS, runner.device)
+    prefix = runner.prefix[:MAX_ROWS]
+    for i, p in fronts.items():
+        blocks = torch.zeros(MAX_ROWS, keys[i].nblocks + 1, prefix.shape[1], dtype=prefix.dtype, device=runner.device)  # fmt: skip
+        mp.mla_pre_launch(
+            keys[i], prefix=prefix, blocks=blocks, w=p.mla[1], out=_mla_outputs(MAX_ROWS, runner.device),
+            scratch=runner.scratch, layer=i, epoch=runner.epoch, pack=pack.throwaway(i),
+        )  # fmt: skip
+    torch.cuda.synchronize()
+    logger.info("monokernel: SGLANG_AMD_MONO_K3_MLA_PACK is on: %d MLA fronts at %d rows also store the index keys and the KV rows", len(keys), MAX_ROWS)  # fmt: skip
+    return pack
+
+
 def _build_index_split(by_width: dict, runner, group):
     """The split index select of the MAX_ROWS-row step, or None, logged, where a rank cannot
     run it. Collective."""
@@ -863,7 +899,9 @@ def _build_index_split(by_width: dict, runner, group):
     if why is not None:
         logger.warning("monokernel: no split index select: %s", why)
         return None
-    return host.IndexSplit(runner, MAX_ROWS, host.table_width(layers), group)
+    return host.IndexSplit(
+        runner, MAX_ROWS, host.table_width(layers), group, one_store=INDEX_ONE_STORE
+    )
 
 
 def _build_sparse_core(by_width: dict, runner, group):
@@ -890,7 +928,9 @@ def _build_dsa_core(by_width: dict, runner, group):
     if why is not None:
         logger.warning("monokernel: no joined DSA launch: %s", why)
         return None
-    return host.DsaCore(runner, index_split_host.table_width(layers), group)
+    return host.DsaCore(
+        runner, index_split_host.table_width(layers), group, one_store=INDEX_ONE_STORE
+    )
 
 
 def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
@@ -1590,6 +1630,7 @@ class _Built:
     index_split = None  # index_split_host.IndexSplit, under INDEX_SPLIT
     sparse_core = None  # sparse_core_host.SparseCore, under SPARSE_CORE
     dsa_core = None  # dsa_core_host.DsaCore, under DSA_CORE: in place of the two above
+    mla_pack = None  # mla_pack_host.MlaPack, under MLA_PACK
     runs: dict = {}  # {launch width: {DSA layer: kda_run_host.Run}}, under FOUR_LAYERS
     _launched: Any = None  # (the last layer an earlier layer's run has launched, its output)
     _ran = 0  # the runs launched in this step
@@ -1665,6 +1706,8 @@ class _Built:
         self._k1_state = k1_mod.prepare(k1_batch, forward_batch)
         self._k1_engaged = []
         self._launched, self._ran = None, 0
+        if self.mla_pack is not None:
+            self.mla_pack.launched = 0
         self._check_handoff = []
         hidden = m.embed_tokens(input_ids) if input_embeds is None else input_embeds
         start(forward_batch)
@@ -1685,6 +1728,8 @@ class _Built:
         # Once a step, after the last layer: the conv inputs handed back to
         # SGLang's speculative window, which only reads them at accept.
         k1_mod.finish(k1_batch, self._k1_state, self._k1_engaged)
+        if self.mla_pack is not None and self._plan.key.rows == MAX_ROWS and torch.cuda.is_current_stream_capturing():
+            logger.info("monokernel: graph captured at %d rows: %d of %d MLA fronts packed", MAX_ROWS, self.mla_pack.launched, len(self.mla_pack.keys))  # fmt: skip
         built = self.runs.get(self._plan.key.rows)
         if built and torch.cuda.is_current_stream_capturing():
             # a replay launches exactly what its capture did
@@ -1846,9 +1891,10 @@ class _Built:
         out = self._mla_out[rows]
         # The launch reads the stream and does not add to it, as K1 does.
         set_written(hidden, forward_batch)
+        table = self._pack_table(packed, out, forward_batch)
         mp.mla_pre_launch(
-            key, prefix=hidden, blocks=bank.block_residual, w=w, out=out,
-            scratch=self.runner.scratch, layer=packed.i, epoch=self.runner.epoch,
+            key if table is None else self.mla_pack.keys[packed.i], prefix=hidden, blocks=bank.block_residual,
+            w=w, out=out, scratch=self.runner.scratch, layer=packed.i, epoch=self.runner.epoch, pack=table,
         )  # fmt: skip
         if key.write_idx >= 0:
             bank._count_write(None)  # the launch wrote the bank row
@@ -1866,7 +1912,9 @@ class _Built:
         }  # fmt: skip
         attn.indexer.__dict__["_mono_pre"] = {
             "q": out["idx_q"], "k": out["idx_k"], "w": out["idx_w"],
+            **({} if table is None else {"packed": self.mla_pack.query}),
         }  # fmt: skip
+        indexer_pre = attn.indexer.__dict__["_mono_pre"]
         settled = None
         if self.dsa_core is not None and rows == MAX_ROWS:
             topk, attend, settled = self.dsa_core.hooks_of(packed.i, attn, out["gate"])
@@ -1882,12 +1930,32 @@ class _Built:
             core = self._pre_o_proj(layer, x, forward_batch, zero_allocator)
             if settled is not None:
                 settled()
+            # idx_q and idx_w were not written: an indexer that read them read an older step's
+            assert "packed" not in indexer_pre, f"layer {packed.i}: SGLang did not take the packed query"
             return core
         finally:
             attn.__dict__.pop("_mono_pre", None)
             attn.indexer.__dict__.pop("_mono_pre", None)
             attn.indexer.__dict__.pop("_mono_topk", None)
             attn.attn_mqa.__dict__.pop("_mono_sparse", None)
+
+    def _pack_table(self, packed, out: dict, forward_batch):
+        """The table with which this layer's front also does SGLang's FP4 index front, or None: two launches."""
+        if self.mla_pack is None or self._check or out["q"].shape[0] != MAX_ROWS:
+            return None
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm import (
+            mono_front_targets,
+        )
+
+        targets = mono_front_targets(
+            attn=packed.module.self_attn, forward_batch=forward_batch, pre=out
+        )
+        table = None if targets is None else self.mla_pack.table(packed.i, targets)
+        if table is None:
+            logger.warning("monokernel: MLA front %d not packed: %s", packed.i, "SGLang declined" if targets is None else "no table in this capture")  # fmt: skip
+        else:
+            self.mla_pack.launched += 1
+        return table
 
     def _pre_o_proj(self, layer, x, forward_batch, zero_allocator):
         """``KimiK3DecoderLayer._run_self_attn`` stopped before o_proj: the
