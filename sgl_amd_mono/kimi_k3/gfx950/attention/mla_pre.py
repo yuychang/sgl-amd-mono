@@ -184,7 +184,8 @@ class MlaPreBuild:
     # stage 1 / 2's weights (w_qkv, w_g, w_k, w_p, w_qb, w_iq) in MFMA operand
     # tiles (wfmt.tile_bf16): a wave load reads one 1 KB piece; the same bits
     tiled: bool = False
-    # DCP8: no q_b (nor its absorb), and the normed q latent goes out for the launch that does run it
+    # DCP8: no q_b (nor its absorb), and the normed q latent goes out for the launch that does run it.
+    # NOT RUN ON A GPU; compiled for 2, 4 and 8 blocks only, and no caller builds it yet
     index_only: bool = False
 
     @property
