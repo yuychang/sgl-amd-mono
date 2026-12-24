@@ -70,16 +70,17 @@ DCP8_DEVICE pack canonical(pack v) {
   return v;
 }
 
-// kPolls polls of a slot: whether its pack arrived. A count and no branch in the loop: with the clock in here a sum took
-// 0.3-1.6 us longer.
+// kPolls polls of the wave's slots: whether every lane's pack arrived. The wave leaves together, as a pack that is there
+// stays until the next round: one count for all lanes and no lane masks. With a count in each lane a wide sum took 1 us
+// longer, with the clock in the loop another 1.
 template <class Test>
-DCP8_DEVICE bool arrives(const pack* slot, pack& v) {
+DCP8_DEVICE bool arrive(const pack* slot, pack& v) {
   for (int i = 0; i < kPolls; ++i) {
     asm volatile("" ::: "memory");  // or the load leaves the loop
     v = __builtin_nontemporal_load(slot);
     uint32_t wait = unset(v[0]);
     if constexpr (!Test::kFirstWordOnly) wait |= unset(v[1]) | unset(v[2]) | unset(v[3]);
-    if (wait == 0) return true;
+    if (__builtin_amdgcn_ballot_w64(wait != 0) == 0) return true;
   }
   return false;
 }
@@ -87,9 +88,9 @@ DCP8_DEVICE bool arrives(const pack* slot, pack& v) {
 template <class Test>
 DCP8_DEVICE pack poll(const pack* slot, uint64_t deadline) {
   pack v;
-  if (__builtin_expect(arrives<Test>(slot, v), 1)) return v;
+  if (__builtin_expect(arrive<Test>(slot, v), 1)) return v;
   const uint64_t start = __builtin_amdgcn_s_memrealtime();
-  while (!arrives<Test>(slot, v))
+  while (!arrive<Test>(slot, v))
     if (__builtin_amdgcn_s_memrealtime() - start > deadline) __builtin_trap();
   return v;
 }
