@@ -31,6 +31,15 @@ def test_only_batches_past_the_prefill_graphs_are_taken():
     assert takes == [4097, 12226, 16384]
 
 
+def test_every_rank_owns_rows_of_every_batch_taken(monkeypatch):
+    own = lambda n: min(host.shard(n, r)[1] for r in range(rows.WORLD))  # noqa: E731
+    assert min(own(n) for n in range(host.GRAPH_TOKENS + 1, host.MAX_TOKENS + 1)) == 506
+    monkeypatch.setattr(host, "GRAPH_TOKENS", 0)
+    taken = [n for n in range(1, 200) if host.RowsOProj.takes(n)]
+    assert taken == [n for n in range(1, 200) if own(n)]
+    assert 8 in taken and 9 not in taken and 49 not in taken and 57 in taken
+
+
 @pytest.mark.parametrize("tokens", (4097, 12226, 12288))
 def test_the_shards_are_sglangs(tokens):
     from sglang.srt.layers.layer_boundary.residual.attn_bank_hip import row_shard
@@ -61,15 +70,22 @@ def small(monkeypatch):
     return SimpleNamespace(heads=heads, launched=launched)
 
 
+def test_an_exchange_that_leaves_a_rank_without_rows_is_refused(small):
+    exchange = host.Exchange(None, RANK, torch.device("cpu"), 30.0)
+    with pytest.raises(ValueError, match="without any"):
+        exchange(small.heads[RANK, :27])  # shards of 4: rank 7 would start at row 28
+    assert exchange.epoch == 0 and not small.launched
+
+
 def test_the_rows_are_the_whole_products(small):
     whole = torch.randn(8, 32).to(BF)
     exchange = host.Exchange(None, RANK, torch.device("cpu"), 30.0)
-    out = host.RowsOProj(exchange, whole).o_proj(small.heads[RANK, :27])
-    assert out.shape == (4, 8)  # 27 rows are eight shards of 4, this rank's all tokens
+    out = host.RowsOProj(exchange, whole).o_proj(small.heads[RANK, :31])
+    assert out.shape == (4, 8)  # 31 rows are eight shards of 4, this rank's all tokens
     x = small.heads[:, 12:16].transpose(0, 1).reshape(4, 32)
     assert torch.equal(out, torch.nn.functional.linear(x, whole))
     host.RowsOProj(exchange, whole).o_proj(small.heads[RANK, :40])
-    assert small.launched == [(27, 1, 30.0), (40, 2, 30.0)]
+    assert small.launched == [(31, 1, 30.0), (40, 2, 30.0)]
 
 
 def test_the_product_leaves_the_padding_alone():

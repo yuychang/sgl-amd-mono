@@ -82,6 +82,13 @@ def shard(tokens: int, rank: int) -> tuple[int, int]:
     return size, max(0, min(size, tokens - rank * size))
 
 
+def every_rank_owns(tokens: int) -> bool:
+    """Whether every rank keeps at least one of ``tokens`` rows, which the exchange's memory rests on: a rank writes
+    one half while the others may still read the half before, and only the wait for all of them, on rows of its own,
+    keeps it from being two launches ahead. A rank without rows waits for nobody."""
+    return shard(tokens, rows.WORLD - 1)[1] > 0
+
+
 class Exchange:
     """The launch and the memory the ranks read from each other. Building it is collective."""
 
@@ -99,6 +106,10 @@ class Exchange:
     def __call__(self, core: torch.Tensor) -> torch.Tensor:
         """[tokens, 1536] of this rank's heads -> [this rank's rows, 12288] of every rank's."""
         tokens = core.shape[0]
+        if not every_rank_owns(tokens):
+            raise ValueError(
+                f"{tokens} rows leave a rank without any: it would not wait for the others"
+            )
         out = core.new_empty((shard(tokens, self.rank)[1], rows.WORLD * COLUMNS))
         self.epoch += 1
         rows.ops().exchange(
@@ -123,7 +134,7 @@ class RowsOProj:
     @staticmethod
     def takes(tokens: int) -> bool:
         """The same on every rank: a rank that took the other route would leave its peers waiting."""
-        return GRAPH_TOKENS < tokens <= MAX_TOKENS
+        return GRAPH_TOKENS < tokens <= MAX_TOKENS and every_rank_owns(tokens)
 
     def o_proj(self, core: torch.Tensor) -> torch.Tensor:
         """This rank's [rows of a shard, 7168] of the complete output; what is past the last token is not written."""
