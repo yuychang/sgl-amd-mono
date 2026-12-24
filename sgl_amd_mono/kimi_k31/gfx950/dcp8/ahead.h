@@ -11,6 +11,8 @@
 // The winners are topk.h's, in another order: by their thread in the row, not in the list of 2048. Where the histogram has
 // no such edge, a withheld key could win, or the ties at the threshold are not all taken, the row takes topk.h's whole
 // path under the next flag. Every rank decides that from the words all of them published, so all ranks do.
+//
+// NOT RUN ON A GPU, and not compiled since its histogram steps in the score (b040629).
 #pragma once
 
 #include "topk.h"
