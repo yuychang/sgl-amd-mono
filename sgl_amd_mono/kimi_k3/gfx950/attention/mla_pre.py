@@ -533,7 +533,7 @@ def stage_keys(c):
     a = c["args"]
     tab = a["idx_q"]
     if tid < IK // ROWS:
-        c["poll"]([(c["krdy"], tid, 1)])
+        c["poll"]([(c["krdy"], tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     t = fx.min(wave, s - 1)
     w = fx.Int32(
@@ -619,7 +619,7 @@ def store_kv_rope(c):
     """The latent KV rows' 64 rope columns, as they are."""
     s, lane, wave, tid = c["S"], c["lane"], c["wave"], c["tid"]
     if tid < ROPE // ROWS:
-        c["poll"]([(c["krdy"], IK // ROWS + tid, 1)])
+        c["poll"]([(c["krdy"], IK // ROWS + tid, 1)], wave_agrees=Agrees.OWN_ADDRESS)
     gpu.barrier()
     t = fx.min(wave, s - 1)
     w = bo.buffer_load(
