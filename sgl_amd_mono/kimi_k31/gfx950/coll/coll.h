@@ -15,6 +15,8 @@
 //
 // pull: a rank copies its slice to its export buffer, waits until the stores are acknowledged, raises a flag at every
 // peer, and reads theirs behind their flags. The grid is fixed, so all blocks count alike and the launch has one parity.
+// Behind a flag a stale line would pass for data, so the copies go at system scope. The other two poll for the data
+// themselves, with loads that would never end if a cache could serve them.
 //
 // The launches on one inbox or export must come in one order, the same on every rank: one stream.
 #pragma once
@@ -233,8 +235,18 @@ DCP8_DEVICE T load_sys(const T* src) {
   return __hip_atomic_load(src, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// Waits until this wave's stores are acknowledged.
-DCP8_DEVICE void wait_stores() {
+DCP8_DEVICE void store_sys(pack* dst, pack v) {
+  asm volatile("global_store_dwordx4 %0, %1, off sc0 sc1" : : "v"(dst), "v"(v) : "memory");
+}
+
+DCP8_DEVICE pack load_sys(const pack* src) {
+  pack v;
+  asm volatile("global_load_dwordx4 %0, %1, off sc0 sc1" : "=v"(v) : "v"(src) : "memory");
+  return v;
+}
+
+// Waits until this wave's loads and stores are done, those in asm too, which the compiler does not see.
+DCP8_DEVICE void wait_memory() {
   asm volatile("" ::: "memory");
   __builtin_amdgcn_s_waitcnt(0x0f70);  // vmcnt(0), other counters untouched
   asm volatile("" ::: "memory");
@@ -256,8 +268,8 @@ __global__ __launch_bounds__(kThreads) void pull_kernel(const Pull<Test> p) {
   if constexpr (Test::kFlagFirst) raise();
   Test::pause(p.test, 0);
   for (int at = bid * kWave + lane + wave * kStride; at < p.part; at += kWorld * kStride)
-    __builtin_nontemporal_store(p.x[at], mine + at);
-  wait_stores();
+    store_sys(mine + at, p.x[at]);
+  wait_memory();
   __syncthreads();
   if constexpr (!Test::kFlagFirst) raise();
 
@@ -273,7 +285,8 @@ __global__ __launch_bounds__(kThreads) void pull_kernel(const Pull<Test> p) {
   for (int at = bid * kWave + lane; at < p.part; at += kPullAhead * kStride) {
     pack v[kPullAhead];
 #pragma unroll
-    for (int i = 0; i < kPullAhead; ++i) v[i] = __builtin_nontemporal_load(theirs + min(at + i * kStride, p.part - 1));
+    for (int i = 0; i < kPullAhead; ++i) v[i] = load_sys(theirs + min(at + i * kStride, p.part - 1));
+    wait_memory();
 #pragma unroll
     for (int i = 0; i < kPullAhead; ++i)
       if (at + i * kStride < p.part) p.y[gathered(p, peer, at + i * kStride)] = v[i];

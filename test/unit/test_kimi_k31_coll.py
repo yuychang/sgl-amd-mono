@@ -54,6 +54,8 @@ def test_the_memory_holds_the_widest_step(built):
         it.sums.positions % 64 == 0 and it.sums.rounds.numel() * 64 == it.sums.positions
     )
     assert it.sums.positions * 8 * 8 >= 36 * 10752
+    # one stride for every width, or the buffers of two widths overlap
+    assert {a[4] for n, a in built.ran if n == "sum"} == {it.sums.positions}
     assert all(args[-1] == 200_000_000 and args[-2] == 3 for _, args in built.ran)
 
 
