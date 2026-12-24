@@ -58,6 +58,10 @@ class _Spoiled:
         _spoil(args[8]), _spoil(args[9])
         self._ops.topk(*args)
 
+    def topk_ahead(self, *args):
+        _spoil(args[8]), _spoil(args[9])
+        self._ops.topk_ahead(*args)
+
     def front_query(self, *args):
         _spoil(args[2])
         self._ops.front_query(*args)
@@ -65,6 +69,10 @@ class _Spoiled:
     def front_select(self, *args):
         _spoil(args[8]), _spoil(args[9]), _spoil(args[19])
         self._ops.front_select(*args)
+
+    def front_select_ahead(self, *args):
+        _spoil(args[8]), _spoil(args[9]), _spoil(args[19])
+        self._ops.front_select_ahead(*args)
 
 
 def _spoil(t: torch.Tensor) -> None:
@@ -78,6 +86,18 @@ def _differing(got, want) -> int:
         )
         for a, b in zip(got, want, strict=True)
     )
+
+
+def _as_sets(outs) -> tuple:
+    """A launch's outputs with each row's slots in ascending order, and where a slot follows a -1: the select of
+    ahead.h gives topk.h's slots in another order."""
+    seen = ()
+    for t in outs:
+        if t.dtype == torch.int32 and t.dim() == 2:
+            seen += ((t[:, 1:] >= 0) & (t[:, :-1] < 0),)
+            t = t.sort(1).values
+        seen += (t,)
+    return seen
 
 
 def _total(n: int) -> int:
@@ -98,23 +118,23 @@ def _capture(fn):
     return graph, outs
 
 
-def _compare(name: str, launch, reference, refill) -> None:
+def _compare(name: str, launch, reference, refill, view=tuple) -> None:
     """``launch(i)`` against ``reference()``: eagerly, then replayed on new inputs. The control is an output that
     nothing wrote: it must differ."""
     refill(0)
-    bad = _differing(sum((launch(i) for i in range(LAYERS)), ()), reference())
+    bad = _differing(view(sum((launch(i) for i in range(LAYERS)), ())), view(reference()))
     _idle()
     graph, outs = _capture(lambda: sum((launch(i) for i in range(LAYERS)), ()))
     for seed in (1, 2, 3):
         refill(seed)
-        want = reference()
+        want = view(reference())
         for out in outs:
             _spoil(out)
-        assert not _total(_differing(outs, want) == 0), f"{name}: the control passed"
+        assert not _total(_differing(view(outs), want) == 0), f"{name}: the control passed"
         _idle()
         graph.replay()
         torch.cuda.synchronize()
-        bad += _differing(outs, want)
+        bad += _differing(view(outs), want)
     bad = _total(bad)
     if dist.get_rank() == 0:
         print(f"CHECK {name}: bytes differing {bad} (4 rounds of {LAYERS} launches, 8 ranks)", flush=True)  # fmt: skip
@@ -199,7 +219,7 @@ def _check_tail(rank: int, device, comm, rows_list) -> None:
         assert not _total(_differing(got, want)), f"tail rows {rows}, spoiled inbox"
 
 
-def _check_topk(rank: int, device, cases) -> None:
+def _check_topk(rank: int, device, cases, ahead: bool = False) -> None:
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (  # fmt: skip
         dcp_global_slots_localized_hip,
         dcp_local_candidates_hip,
@@ -208,8 +228,9 @@ def _check_topk(rank: int, device, cases) -> None:
 
     from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
 
-    topk = host.TopK(dist.group.WORLD, rank, device)
+    topk = host.TopK(dist.group.WORLD, rank, device, ahead)
     topk.warm_up()
+    view = _as_sets if ahead else tuple
     span = 64 * WORLD
     for rows, context, step in cases:
         width = context // WORLD + 1
@@ -260,8 +281,8 @@ def _check_topk(rank: int, device, cases) -> None:
             return slots, counts
 
         pulled = int(topk.state[-1])
-        name = f"topk rows {rows} context {context} step {step}"
-        _compare(name, launch, lambda: sum(want, ()), refill)
+        name = f"topk{topk.suffix} rows {rows} context {context} step {step}"
+        _compare(name, launch, lambda: sum(want, ()), refill, view)
         pulled = int(topk.state[-1]) - pulled
         assert _total(pulled) > 0 or not step, f"{name}: no row needed the full rows"
         got = ()
@@ -272,10 +293,10 @@ def _check_topk(rank: int, device, cases) -> None:
             exchange[halves, torch.arange(rows, device=device)] = PATTERN
             _idle()
             got += launch(i)
-        assert not _total(_differing(got, sum(want, ()))), f"{name}, spoiled exchange"
+        assert not _total(_differing(view(got), view(sum(want, ())))), f"{name}, spoiled exchange"
 
 
-def _check_front(rank: int, device, cases) -> None:
+def _check_front(rank: int, device, cases, ahead: bool = False) -> None:
     """The front against ``topk.hip`` and SGLang's merged GEMM and w_kc, which is ``dsa_bmm96_wkc`` or, past its rows,
     ``torch.bmm``, on the server's order of calls."""
     from sglang.kernels.ops.gemm.dsa_bmm96_hip import (  # fmt: skip
@@ -289,7 +310,8 @@ def _check_front(rank: int, device, cases) -> None:
     from sgl_amd_mono.kimi_k31.gfx950.dcp8 import host
 
     topk = host.TopK(dist.group.WORLD, rank, device)
-    front = host.Front(host.TopK(dist.group.WORLD, rank, device))
+    front = host.Front(host.TopK(dist.group.WORLD, rank, device, ahead))
+    view = _as_sets if ahead else tuple
     host.FRONT_ROWS = frozenset(rows for rows, *_ in cases)
     topk.warm_up(), front.topk.warm_up()
     gen = torch.Generator(device=device).manual_seed(
@@ -348,8 +370,8 @@ def _check_front(rank: int, device, cases) -> None:
                 outs += (q, *select(topk, i), absorbed)
             return outs
 
-        name = f"front rows {rows} context {context} step {step}"
-        _compare(name, launch, reference, refill)
+        name = f"front{front.topk.suffix} rows {rows} context {context} step {step}"
+        _compare(name, launch, reference, refill, view)
         want, got = reference(), ()
         for i in range(LAYERS):
             _idle()
@@ -358,10 +380,10 @@ def _check_front(rank: int, device, cases) -> None:
             exchange[halves, torch.arange(rows, device=device)] = PATTERN
             _idle()
             got += launch(i)
-        assert not _total(_differing(got, want)), f"{name}, spoiled exchange"
+        assert not _total(_differing(view(got), view(want))), f"{name}, spoiled exchange"
 
 
-def _run(rank: int, port: int, tail_rows, topk_cases, front_cases) -> None:
+def _run(rank: int, port: int, tail_rows, topk_cases, front_cases, ahead) -> None:
     from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (  # fmt: skip
         destroy_all_dcp_ll_comms_hip,
         init_dcp_ll_comm_hip,
@@ -381,21 +403,23 @@ def _run(rank: int, port: int, tail_rows, topk_cases, front_cases) -> None:
             assert comm is not None and comm.a2a_enabled
             _check_tail(rank, device, comm, tail_rows)
         if topk_cases:
-            _check_topk(rank, device, topk_cases)
+            _check_topk(rank, device, topk_cases, ahead)
         if front_cases:
-            _check_front(rank, device, front_cases)
+            _check_front(rank, device, front_cases, ahead)
         _idle()
     finally:
         destroy_all_dcp_ll_comms_hip(group)
         dist.destroy_process_group()
 
 
-def run(tail_rows=(), topk_cases=(), front_cases=()) -> None:
+def run(tail_rows=(), topk_cases=(), front_cases=(), ahead=False) -> None:
     with socket.socket() as sock:
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     torch.multiprocessing.spawn(
-        _run, args=(port, tail_rows, topk_cases, front_cases), nprocs=WORLD
+        _run,
+        args=(port, tail_rows, topk_cases, front_cases, ahead),
+        nprocs=WORLD,
     )
 
 
@@ -409,6 +433,10 @@ def test_the_topk_has_the_bytes_of_the_separate_launches():
 
 def test_the_front_has_the_bytes_of_the_separate_launches():
     run(front_cases=FRONT_CASES)
+
+
+def test_the_select_ahead_of_the_cut_has_the_same_slots_of_every_row():
+    run(topk_cases=TOPK_CASES, front_cases=FRONT_CASES, ahead=True)
 
 
 if __name__ == "__main__":

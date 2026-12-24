@@ -65,7 +65,7 @@ def _constant(source: str, name: str) -> str:
 
 def test_the_host_and_the_kernels_agree_on_the_layouts():
     src = dcp8.sources()
-    assert set(src) == {"device.h", "select.h", "topk.h", "topk.hip", "front.hip", "tail.hip"}  # fmt: skip
+    assert set(src) == {"device.h", "select.h", "topk.h", "ahead.h", "topk.hip", "front.hip", "tail.hip"}  # fmt: skip
     assert int(_constant(src["device.h"], "kWorld")) == dcp8.WORLD
     assert int(_constant(src["select.h"], "kTopK")) == host.TOPK
     assert int(_constant(src["topk.h"], "kMaxRows")) == host.TOPK_ROWS

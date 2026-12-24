@@ -21,7 +21,7 @@
 // their use, and stages them in LDS, where one wave runs the whole chain. Only the select's blocks wait for peers.
 #include <torch/library.h>
 
-#include "topk.h"
+#include "ahead.h"
 
 namespace dcp8 {
 namespace front {
@@ -232,7 +232,8 @@ DCP8_DEVICE void project(const Proj& b, ProjSmem<kMT>& sm, bool load_x, int abso
   }
 }
 
-template <int kMT>
+// kAhead: the select of ahead.h
+template <int kMT, bool kAhead>
 __global__ __launch_bounds__(kThreads) void front_kernel(
     const Params p, const LocalParams q, const Proj b, const int index_ctas, const int stages) {
   __shared__ BlockSmem<kMT> lds;
@@ -243,7 +244,11 @@ __global__ __launch_bounds__(kThreads) void front_kernel(
   if (block < index_ctas) {
     if (stages & kIndex) {
       lds_barrier();
-      gather_block(p, q, block, index_ctas, lds.index);
+      if constexpr (kAhead) {
+        gather_block_ahead(p, q, block, index_ctas, lds.index);
+      } else {
+        gather_block(p, q, block, index_ctas, lds.index);
+      }
     }
     return;
   }
@@ -272,8 +277,10 @@ int32_t check_operands(std::initializer_list<const at::Tensor*> operands) {
   return static_cast<int32_t>(rows);
 }
 
+template <bool kAhead>
 void go(const Params& p, const LocalParams& q, const Proj& b, int index_ctas, int stages) {
-  launch(b.rows <= 16 ? front_kernel<1> : front_kernel<2>, kBlocks, kThreads, p, q, b, index_ctas, stages);
+  const auto kernel = b.rows <= 16 ? front_kernel<1, kAhead> : front_kernel<2, kAhead>;
+  launch(kernel, kBlocks, kThreads, p, q, b, index_ctas, stages);
 }
 
 // x @ wq_b into projected[:, kDimQb:], ahead of the index's scores. x: [rows, 1536], weight: [22528, 1536] tiled,
@@ -288,11 +295,12 @@ void query(const at::Tensor& x, const at::Tensor& weight, const at::Tensor& proj
   b.x = static_cast<const __hip_bfloat16*>(x.data_ptr());
   b.w = static_cast<const __hip_bfloat16*>(weight.data_ptr());
   b.out = static_cast<__hip_bfloat16*>(projected.data_ptr());
-  go(Params{}, LocalParams{}, b, 0, kWq);
+  go<false>(Params{}, LocalParams{}, b, 0, kWq);
 }
 
 // launch_of's arguments, then query's, whose projected[:, :kDimQb] this fills, and w_kc: [96, 32, 4, 4, 16, 8] tiled,
 // absorbed: [rows, 96, 512].
+template <bool kAhead>
 void select(
     const at::Tensor& logits, const at::Tensor& local_lens, const at::Tensor& chunk_scores,
     const at::Tensor& chunk_positions, const at::Tensor& chunk_flags, int64_t min_chunks, const at::Tensor& global_lens,
@@ -315,7 +323,8 @@ void select(
   b.w_kc = static_cast<const bf16x8*>(w_kc.data_ptr());
   b.out = static_cast<__hip_bfloat16*>(projected.data_ptr());
   b.absorbed = static_cast<__hip_bfloat16*>(absorbed.data_ptr());
-  go(l.params, l.local, b, static_cast<int>(std::min<int64_t>(l.tasks, kMaxIndexBlocks)), kQb | kWkc | kIndex);
+  go<kAhead>(
+      l.params, l.local, b, static_cast<int>(std::min<int64_t>(l.tasks, kMaxIndexBlocks)), kQb | kWkc | kIndex);
 }
 
 }  // namespace front
@@ -324,5 +333,6 @@ void select(
 DCP8_LIBRARY(TORCH_EXTENSION_NAME, m) {
   m.def("front_fits", dcp8::front::fits);
   m.def("front_query", dcp8::front::query);
-  m.def("front_select", dcp8::front::select);
+  m.def("front_select", dcp8::front::select<false>);
+  m.def("front_select_ahead", dcp8::front::select<true>);
 }

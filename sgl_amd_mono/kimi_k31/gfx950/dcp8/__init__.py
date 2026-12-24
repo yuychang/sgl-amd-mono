@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The launches of a DSA layer's decode step under DCP8, in HIP C++: ``topk.hip`` selects the rank's share
-of the global top 2048 from its logits, ``front.hip`` does so beside the query's projections, ``tail.hip``
-projects, exchanges, combines and gates the attention's partials. Each writes into memory of the other
-ranks (``host.py``)."""
+of the global top 2048 from its logits (``ahead.h``: a shorter way to the same slots), ``front.hip`` does so
+beside the query's projections, ``tail.hip`` projects, exchanges, combines and gates the attention's partials.
+Each writes into memory of the other ranks (``host.py``)."""
 
 from __future__ import annotations
 

@@ -86,9 +86,13 @@ def max_chunks(width: int) -> int:
 class TopK:
     """``topk.hip``: this rank's share of the global top 2048 of every row. Building it is collective."""
 
-    def __init__(self, group, rank: int, device: torch.device) -> None:
+    def __init__(
+        self, group, rank: int, device: torch.device, ahead: bool = False
+    ) -> None:
         ops = dcp8.ops()
         self.rank = rank
+        # the select of ahead.h: the same slots of a row in another order
+        self.suffix = "_ahead" if ahead else ""
         self.data = PeerBuffer(
             ops.topk_data_bytes(), group, rank, dcp8.WORLD, device, cached=True
         )
@@ -112,7 +116,7 @@ class TopK:
         if not self.serves(local_lens.shape[0], logits, page_table, topk, out_len):
             return None
         return self.launch(
-            dcp8.ops().topk,
+            getattr(dcp8.ops(), f"topk{self.suffix}"),
             logits,
             local_lens,
             global_lens,
@@ -242,7 +246,8 @@ class Front:
         operands, self._open = self._open, None
         self._absorbed = logits.new_empty((rows, HEADS, LATENT), dtype=torch.bfloat16)
         return self.topk.launch(
-            dcp8.ops().front_select, logits, local_lens, global_lens, page_table, page_size, out_len,
+            getattr(dcp8.ops(), f"front_select{self.topk.suffix}"),
+            logits, local_lens, global_lens, page_table, page_size, out_len,
             *operands, self._absorbed,
         )  # fmt: skip
 
