@@ -118,3 +118,22 @@ def test_block_write_launch_gathers_its_bank_row(monkeypatch) -> None:
     assert capture(SimpleNamespace(**{**vars(pk), "write": False}), set()) is False
     monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT")
     assert capture(pk, set()) is False
+
+
+def test_front_weights_wait_in_registers_only_on_tiles_they_fit() -> None:
+    """OPT_FRONT_REG's stage takes tasks of 28 MFMAs a wave on tiles of whole 16-column waves; its x leaves room for
+    the CTA's other 3 KB in every bucket it is on for."""
+    from sgl_amd_mono.kimi_k31.gfx950.stages import front_reg
+    from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
+
+    word = opt.WIDE_OPT | opt.OPT_FRONT_REG
+    on = set()
+    for L in wide.SUPPORTED_L:
+        for b in wide.buckets(L):
+            bm, bn, _, _, ks = (int(v) for v in wide.cfg_rows(b, L, word)[3].split(":"))
+            router = mf.ROUTER_TILE.get(bm, (bn,))[0]
+            if b > bm or not front_reg.applies(7168 // ks, (bn, router)):
+                continue
+            on.add(b)
+            assert front_reg.lds_words(b, bm, 7168 // ks) * 4 <= 163840 - 3072, (b, L)
+    assert {16, 24, 32, 48, 66, 96} <= on and max(on) <= 128

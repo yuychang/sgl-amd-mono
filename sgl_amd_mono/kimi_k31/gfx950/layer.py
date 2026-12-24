@@ -36,7 +36,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
 from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pre
-from sgl_amd_mono.kimi_k31.gfx950.stages import coll, ip_reg
+from sgl_amd_mono.kimi_k31.gfx950.stages import coll, front_reg, ip_reg
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import gc_pairs, red_words
@@ -54,6 +54,8 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
     w_preload,
 )
 from sgl_amd_mono.kimi_k31.opt import (
+    OPT_FRONT_REG,
+    OPT_FRONT_TILED,
     OPT_GRAM_CACHE,
     OPT_HEAD_AHEAD,
     OPT_HEAD_SPLIT2,
@@ -528,6 +530,15 @@ def kda_layer(
         | {1: 0, 2: OPT_HEAD_SPLIT2, 4: OPT_HEAD_SPLIT4}[split]
         | (OPT_HEAD_AHEAD if head_ahead else 0)
     )
+    # opt: the front's weights wait in registers for the MLP seam's x
+    fr_regs = bool(
+        opt & OPT_FRONT_REG
+        and tmf == 1
+        and front_reg.applies(ktf, (gf.bn, rbn) if router else (gf.bn,))
+    )
+    fr_tiled = fr_regs and bool(opt & OPT_FRONT_TILED)
+    if fr_regs:
+        opt_tag |= OPT_FRONT_REG | (OPT_FRONT_TILED if fr_tiled else 0)
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R
@@ -613,6 +624,17 @@ def kda_layer(
             kw: KdwLds
             srt: SortLds
 
+    if fr_regs:
+
+        @fx.struct
+        class FrontLds:
+            x: fx.Array[fx.Int32, front_reg.lds_words(m, gf.bm, ktf), 16]
+
+        # the union above and the front's x
+        Smem = fx.union(
+            type("Smem", (), {"__annotations__": {**Smem.__annotations__, "fr": FrontLds}})
+        )
+
     if head_ahead:
 
         @fx.struct
@@ -658,41 +680,65 @@ def kda_layer(
         tid = env["tid"]
         m0 = fx.Int32(0)
         a6 = ka("wf", "cnt", "scratch")
-        wpre = w_preload(
-            tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
-        )
+        if const_expr(fr_regs):
+            ops = front_reg.load_w(
+                tid, a6.wf, H, nlim, n0, sk * ktf, ktf, wrow_f, fr_tiled
+            )
+            # every wave's loads, and what its earlier tasks still owe a peer, are issued before a wave polls
+            gpu.barrier()
+        else:
+            wpre = w_preload(
+                tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
+            )
         post._front_wait(
             env["co"], m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
         )
         mf._fine(env["cf"], "fr x")
         fbuf = env["sp"](a6, "fbuf")
-        mma_tile(
-            tid,
-            env["xm"],
-            H,
-            m,
-            m0,
-            a6.wf,
-            H,
-            nlim,
-            n0,
-            sk * ktf,
-            ktf,
-            gf.bm,
-            bn_,
-            wm_,
-            wn_,
-            env["xs"],
-            env["ws"],
-            None,
-            DEPTH,
-            atomic_lin(fbuf, nf, n0, m, nlim, False),
-            env["cl"],
-            CM_SYS,
-            wrow=wrow_f,
-            wpre=wpre,
-            pad_skip=ps_f,
-        )
+        flin = atomic_lin(fbuf, nf, n0, m, nlim, False)
+        if const_expr(fr_regs):
+            front_reg.mma(
+                tid,
+                env["xm"],
+                H,
+                m,
+                gf.bm,
+                bn_,
+                sk * ktf,
+                ktf,
+                ops,
+                env["fr"],
+                env["cl"],
+                flin,
+            )
+        else:
+            mma_tile(
+                tid,
+                env["xm"],
+                H,
+                m,
+                m0,
+                a6.wf,
+                H,
+                nlim,
+                n0,
+                sk * ktf,
+                ktf,
+                gf.bm,
+                bn_,
+                wm_,
+                wn_,
+                env["xs"],
+                env["ws"],
+                None,
+                DEPTH,
+                flin,
+                env["cl"],
+                CM_SYS,
+                wrow=wrow_f,
+                wpre=wpre,
+                pad_skip=ps_f,
+            )
         mf._fine(env["cf"], "fr mma")
         _arrive_all(
             tid,
@@ -1416,6 +1462,7 @@ def kda_layer(
                         xm=xm,
                         xs=lds.xs.ptr,
                         ws=lds.ws.ptr,
+                        fr=st.fr.peek().x.ptr if const_expr(fr_regs) else None,
                         cl=cl,
                         slot=slot,
                     )
@@ -1440,51 +1487,74 @@ def kda_layer(
                     m0 = (tile // tnf) * gf.bm
                     n0 = (tile % tnf) * gf.bn
                     a6 = ka("wf", "cnt", "scratch")
-                    wpre = w_preload(
-                        tid,
-                        a6.wf,
-                        H,
-                        nf,
-                        n0,
-                        sk * ktf,
-                        ktf,
-                        gf.bm,
-                        gf.bn,
-                        DEPTH,
-                        wrow_f,
-                    )
+                    if const_expr(fr_regs):
+                        ops = front_reg.load_w(
+                            tid, a6.wf, H, nf, n0, sk * ktf, ktf, wrow_f, fr_tiled
+                        )
+                        gpu.barrier()  # as front_zone's
+                    else:
+                        wpre = w_preload(
+                            tid,
+                            a6.wf,
+                            H,
+                            nf,
+                            n0,
+                            sk * ktf,
+                            ktf,
+                            gf.bm,
+                            gf.bn,
+                            DEPTH,
+                            wrow_f,
+                        )
                     post._front_wait(
                         co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
                     )
                     mf._fine(cf, "fr x")
                     fbuf = sp(a6, "fbuf")
-                    mma_tile(
-                        tid,
-                        xm,
-                        H,
-                        m,
-                        m0,
-                        a6.wf,
-                        H,
-                        nf,
-                        n0,
-                        sk * ktf,
-                        ktf,
-                        gf.bm,
-                        gf.bn,
-                        gf.wm,
-                        gf.wn,
-                        lds.xs.ptr,
-                        lds.ws.ptr,
-                        None,
-                        DEPTH,
-                        atomic_lin(fbuf, nf, n0, m, nf, False),
-                        cl,
-                        CM_SYS,
-                        wrow=wrow_f,
-                        wpre=wpre,
-                        pad_skip=ps_f,
-                    )
+                    flin = atomic_lin(fbuf, nf, n0, m, nf, False)
+                    if const_expr(fr_regs):
+                        front_reg.mma(
+                            tid,
+                            xm,
+                            H,
+                            m,
+                            gf.bm,
+                            gf.bn,
+                            sk * ktf,
+                            ktf,
+                            ops,
+                            st.fr.peek().x.ptr,
+                            cl,
+                            flin,
+                        )
+                    else:
+                        mma_tile(
+                            tid,
+                            xm,
+                            H,
+                            m,
+                            m0,
+                            a6.wf,
+                            H,
+                            nf,
+                            n0,
+                            sk * ktf,
+                            ktf,
+                            gf.bm,
+                            gf.bn,
+                            gf.wm,
+                            gf.wn,
+                            lds.xs.ptr,
+                            lds.ws.ptr,
+                            None,
+                            DEPTH,
+                            flin,
+                            cl,
+                            CM_SYS,
+                            wrow=wrow_f,
+                            wpre=wpre,
+                            pad_skip=ps_f,
+                        )
                     mf._fine(cf, "fr mma")
                     _arrive_all(
                         tid,

@@ -21,7 +21,7 @@ from chain_bench import EPS, attn_res_ref
 from gemm_coll_bench import graph_us
 from pre_attn_bench import kda_ref, win_bufs, win_ref
 
-from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+from sgl_amd_mono.kimi_k31.opt import OPT_FRONT_TILED, OPT_GRAM_CACHE
 
 TP = 8
 SETS = 3
@@ -689,6 +689,12 @@ def run(args, m, rank, dev, cpu):
         for o, c in zip([args.opt] + arm_opts, arm_cfgs)
     }
     tiled = [wfmt.tile_bf16(w[1]) for w in wsets] if any(reg.values()) else []
+    # OPT_FRONT_TILED: the front's buffer too
+    tiled_f = (
+        [wfmt.tile_bf16(w[3]) for w in wsets]
+        if any(o & OPT_FRONT_TILED for o in reg)
+        else []
+    )
 
     def one(i, sb=None, launch=launch, opt=args.opt):
         if i % step == 0:
@@ -696,6 +702,8 @@ def run(args, m, rank, dev, cpu):
         w_up_r, w_ip, wo, wf_dev, w_sd = wsets[i % len(wsets)]
         if reg[opt]:
             w_ip = tiled[i % len(wsets)]
+        if opt & OPT_FRONT_TILED:
+            wf_dev = tiled_f[i % len(wsets)]
         launch(
             cur["lat_p"][i].data_ptr(),
             cur["sh_p"][i].data_ptr(),
