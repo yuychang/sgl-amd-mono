@@ -60,6 +60,22 @@ def test_the_memory_holds_the_widest_step(built):
     assert all(args[-1] == 200_000_000 and args[-2] == 3 for _, args in built.ran)
 
 
+def test_every_group_over_the_ranks_shares_one_inbox(built):
+    """Two inboxes would need twice the memory, and SGLang's TP and attention-TP groups are asked in one order."""
+    made = [
+        SimpleNamespace(world_size=8, cpu_group=None, rank_in_group=3) for _ in "ab"
+    ]
+    with pytest.raises(RuntimeError, match="plugin_collectives"):
+        coll.install(made, "cpu", deadline_s=2.0, rows=36)
+    for group in made:
+        group.plugin_collectives = None
+    it = coll.install(made, "cpu", deadline_s=2.0, rows=36)
+    assert all(group.plugin_collectives is it for group in made)
+    made[0].world_size = 4
+    with pytest.raises(RuntimeError, match="8 GPUs"):
+        coll.install(made, "cpu", deadline_s=2.0, rows=36)
+
+
 def test_other_messages_are_sglangs(built):
     it, wide = built.it, torch.zeros(4, 7176, dtype=BF)
     for x in (

@@ -5,11 +5,16 @@ the sums of the embeddings, of layer 0 and of a KDA run's exit, the draft's fc g
 from __future__ import annotations
 
 import functools
+import logging
 from pathlib import Path
 from typing import Optional
 
 import torch
 
+logger = logging.getLogger(__name__)
+
+# What SGLang's groups ask before their own communicators. Not in SGLANG_READS: an SGLang without it is refused.
+HOOK = "plugin_collectives"
 WORLD = 8
 # the widest decode step, and what its messages hold a row: [latent | shared] of a KDA run's exit, a rank's logits
 MAX_ROWS = 144
@@ -64,6 +69,7 @@ class Collectives:
         import torch.distributed as dist
 
         self.rank, self.rows = rank, rows
+        self.taken: set[tuple[str, int]] = set()
         self.ticks = int(deadline_s * CLOCK_HZ)
         self.sums = Inbox(_positions(rows, SUM_COLS, WORLD), 2, group, rank, device)
         # 142 MB a GPU at 144 rows: seven copies of a rank's logits, in three rounds
@@ -88,6 +94,7 @@ class Collectives:
         ops().sum(
             x, y, self.sums.addresses, self.sums.rounds, self.sums.positions, self.rank, self.ticks
         )  # fmt: skip
+        self._say("sum", x)
         return y
 
     def all_gather(self, x: torch.Tensor) -> Optional[torch.Tensor]:
@@ -100,7 +107,32 @@ class Collectives:
         ops().gather(
             x, y, self.gathers.addresses, self.gathers.rounds, self.gathers.positions, self.rank, self.ticks
         )  # fmt: skip
+        self._say("gather", x)
         return y
+
+    def _say(self, kind: str, x: torch.Tensor) -> None:
+        if (key := (kind, x.shape[1])) not in self.taken:
+            self.taken.add(key)
+            logger.info("monokernel: one launch runs the %s of %d columns", *key)
+
+
+def install(groups, device, *, deadline_s: float, rows: int) -> Collectives:
+    """The sums and gathers of SGLang's ``groups`` that fit run here from now on. The groups are over the same ranks,
+    and all their calls come on one stream."""
+    group = groups[0]
+    if group.world_size != WORLD:
+        raise RuntimeError(
+            f"the collectives are for {WORLD} GPUs, not {group.world_size}"
+        )
+    if not all(hasattr(g, HOOK) for g in groups):
+        raise RuntimeError(f"this SGLang's groups have no {HOOK}")
+    it = Collectives(
+        group.cpu_group, group.rank_in_group, device, deadline_s=deadline_s, rows=rows
+    )
+    for g in groups:
+        setattr(g, HOOK, it)
+    logger.info("monokernel: the collectives hold %.0f MiB", it.nbytes / 2**20)
+    return it
 
 
 def _takes(x: torch.Tensor) -> bool:

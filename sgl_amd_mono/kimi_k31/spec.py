@@ -28,7 +28,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide
-from sgl_amd_mono.kimi_k31.gfx950 import gemm, rmsnorm
+from sgl_amd_mono.kimi_k31.gfx950 import coll, gemm, rmsnorm
 from sgl_amd_mono.kimi_k31.own import OWN
 from sgl_amd_mono.kimi_k31.expert_layout import expert_layout
 
@@ -45,7 +45,13 @@ SGLANG_READS = {
     "srt/environ.py": ("envs", "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"),
     "srt/models/kimi_k3.py": ("KimiK31ForConditionalGeneration",),
     "srt/runtime_context.py": ("get_parallel", '"attn_dcp_size"'),
-    "srt/distributed/parallel_state.py": ('"dcp_group"', "cpu_group", "rank_in_group"),
+    "srt/distributed/parallel_state.py": (
+        '"dcp_group"',
+        '"attn_tp_group"',
+        "cpu_group",
+        "rank_in_group",
+        "ranks",
+    ),
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "dcp_comm_backend",
     ),
@@ -148,10 +154,22 @@ def _build(model, hf_config, ctx):
         rmsnorm.install(model)
     if "gemm" in OWN:
         gemm.install(gemm.TARGET_SHAPES, ctx.widths, built.runner.device)
+    if "coll" in OWN:
+        _own_collectives(ctx, built.runner.device)
     if DCP8:
         context = k3._text_config(hf_config).context_len
         _install_dcp8(model, built.runner, ctx.widths, context)
     return built
+
+
+def _own_collectives(ctx, device) -> None:
+    """Collective over the TP group. The attention's group is another object over the same ranks."""
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    groups = (parallel.tp_group, parallel.attn_tp_group)
+    groups = tuple(g for g in groups if g.ranks == parallel.tp_group.ranks)
+    coll.install(groups, device, deadline_s=ctx.deadline_s, rows=max(ctx.widths))
 
 
 def _own_gather(model, device) -> None:
