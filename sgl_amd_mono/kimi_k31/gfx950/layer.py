@@ -36,7 +36,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
 from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pre
-from sgl_amd_mono.kimi_k31.gfx950.stages import coll, ip_reg
+from sgl_amd_mono.kimi_k31.gfx950.stages import coll, flow, ip_reg
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import gc_pairs, red_words
@@ -51,7 +51,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
     DEPTH,
     RW,
-    mma_tile,
+    mma_tile as staged_tile,
     pad_units,
     w_preload,
 )
@@ -312,6 +312,11 @@ def kda_layer(
     capture = "attn_res" if capture is True else (capture or False)
     assert capture in (False, "attn_res", "prefix"), capture
     gram_cached = tuple(gram_cached or (0, 0)) if opt & OPT_GRAM_CACHE else None
+    if opt & flow.ENABLE:
+        if L != 6 or m not in range(48, 97, 6) or ip_fmt != wfmt.BF16 or o_fmt != wfmt.BF16 or opt & OPT_IP_REG:
+            opt &= ~flow.ENABLE
+        elif front_rows is not None:
+            front_rows = flow.front_layout(front_rows)
     keyed = key_tuple(
         {
             **locals(),
@@ -353,6 +358,13 @@ def kda_layer(
     if key in _BUILDS:
         return _BUILDS[key]
     gu, gi, go, gf, gs = cfg.up, cfg.inp, cfg.oproj, cfg.front, cfg.sdown
+    flowing = bool(opt & flow.ENABLE)
+    mma_tile = flow.matrix if flowing else staged_tile
+
+    def prefetch(storage, *args):
+        if flowing:
+            return flow.begin(storage, *args, window=8 if m == 90 else 10)
+        return w_preload(*args)
     assert (
         nf == mf.NF
         and gf.ks > 1
@@ -560,6 +572,14 @@ def kda_layer(
         o_r, o_l, o_s = front_rows
 
         def wrow_f(row):
+            if flowing:
+                rank = ka("rank").rank
+                return row + (row < n_r).select(
+                    rank * n_r + o_r,
+                    (row < n_r + n_l).select(
+                        rank * n_l + o_l - n_r, fx.Int32(o_s - n_r - n_l)
+                    ),
+                )
             return row + (row < n_r).select(
                 fx.Int32(o_r),
                 (row < n_r + n_l).select(
@@ -577,12 +597,16 @@ def kda_layer(
     kwl = kdaw.ahead_floats(L, split) if head_ahead else kdaw.lds_floats(L)
     if direct:
         kwl += L * k1.HD
+    if flowing:
+        assert n_u <= BLOCKS and n_i <= BLOCKS and n_o <= BLOCKS
+        assert kwl <= flow.output_base(m)
+        assert gi.bn == 128 and gi.ks == 4 and tmi == 1 and go.bn == gu.bn == 64
     rxw, rww = ip_reg.lds_words(m, gi.bm, kti, x_direct) if ip_regs else (1, 1)
 
     @fx.struct
     class AbLds:
-        xs: fx.Array[fx.Int32, 2 * bmx * RW, 16]
-        ws: fx.Array[fx.Int32, 2 * bnx * RW, 16]
+        xs: fx.Array[fx.Int32, flow.CAPACITY if flowing else 2 * bmx * RW, 16]
+        ws: fx.Array[fx.Int32, 4 if flowing else 2 * bnx * RW, 16]
 
     @fx.struct
     class CLds:
@@ -678,7 +702,7 @@ def kda_layer(
         + (f"_o{opt_tag}" if opt_tag else "")
         + ("_peer_gate" if direct else "")
         + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
-        + "_cs_pH_rp"
+        + ("_flow" if flowing else "") + "_cs_pH_rp"
     )
 
     def front_zone(env, sk, tile, n0, bn_, wm_, wn_, nlim):
@@ -687,7 +711,8 @@ def kda_layer(
         tid = env["tid"]
         m0 = fx.Int32(0)
         a6 = ka("wf", "cnt", "scratch")
-        wpre = w_preload(
+        wpre = prefetch(
+            env["xs"],
             tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
         )
         post._front_wait(
@@ -843,6 +868,9 @@ def kda_layer(
             shs, pd_a = sp(a, "shs"), sr(a, "pdone")
             if const_expr(t1):
                 pre._push_all(ca, bid, m, a.lat_p, a.sh_p)
+                if const_expr(flowing):
+                    if bid < n_u:
+                        flow.prime(lds.xs.ptr, tid, a.w_up, LAT, SL, bid, gu.ks, gu.bm)
             for row in range(bid, m if t1 else 0, BLOCKS):
                 pre._lred(
                     ca, row, m, shs, a.bias + fx.Int64(mf.E * 4) if up_norm else None
@@ -854,7 +882,8 @@ def kda_layer(
                 tile = task // gu.ks
                 m0 = (tile // tnu) * gu.bm
                 n0 = (tile % tnu) * gu.bn
-                wpre = w_preload(
+                wpre = prefetch(
+                    lds.xs.ptr,
                     tid, a.w_up, LAT, SL, n0, sk * ktu, ktu, gu.bm, gu.bn, DEPTH
                 )
                 pre._rows_wait(ca, "lagf_own", m0, gu.bm, m, (sk * ktu) // LSL, nown_u)
@@ -913,6 +942,9 @@ def kda_layer(
                     a.pfx_bytes,
                 )
             stamp(timeline, tls, tid, 2)
+            if const_expr(flowing):
+                if bid >= BLOCKS - n_i:
+                    flow.prime_ip(lds.xs.ptr, tid, ka("w_ip").w_ip, H, nin, bid - (BLOCKS - n_i), m)
             # ---- T2: attention seam
             for row in range(bid, m, BLOCKS):
                 a2 = ka("mid", "bank", "cw_a", "w_in", "scratch")
@@ -1179,7 +1211,8 @@ def kda_layer(
                                 rlin,
                             )
                     else:
-                        wpre = w_preload(
+                        wpre = prefetch(
+                            lds.xs.ptr,
                             tid,
                             w_ip_ptr,
                             H,
@@ -1253,6 +1286,9 @@ def kda_layer(
                         sr(a3, "proj"),
                     )
             stamp(timeline, tls, tid, 4)
+            if const_expr(flowing):
+                if bid < n_o:
+                    flow.prime(lds.xs.ptr, tid, ka("wo").wo, KO, H, bid, go.ks, m)
             a = ka("kda_tab", "scratch")
             proj, kdone = sr(a, "proj"), sr(a, "kdone")
             ca.update(
@@ -1301,7 +1337,8 @@ def kda_layer(
                 m0 = (tile // tno) * go.bm
                 n0 = (tile % tno) * go.bn
                 a4 = ka("core", "wo", "acc_o", "cnt", "kda_tab")
-                wpre = w_preload(
+                wpre = prefetch(
+                    lds.xs.ptr,
                     tid,
                     a4.wo,
                     KO,
@@ -1470,7 +1507,8 @@ def kda_layer(
                     m0 = (tile // tnf) * gf.bm
                     n0 = (tile % tnf) * gf.bn
                     a6 = ka("wf", "cnt", "scratch")
-                    wpre = w_preload(
+                    wpre = prefetch(
+                        lds.xs.ptr,
                         tid,
                         a6.wf,
                         H,
@@ -1718,7 +1756,8 @@ def kda_layer(
                 m0 = (task // tns) * gs.bm
                 n0 = (task % tns) * gs.bn
                 rows = fx.min(m0 + gs.bm, m) - m0
-                wpre = w_preload(
+                wpre = prefetch(
+                    lds.xs.ptr,
                     tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
                 )
                 if tid < rows:
