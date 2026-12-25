@@ -212,7 +212,7 @@ def _install_dcp8(model, runner, widths, context: int) -> None:
         for layer in k3._backbone(model).layers
         if not k1_mod._is_kda_layer(layer)
     ]
-    unknown = set(DCP8) - {"front", "scores", "topk", "attention", "tail"}
+    unknown = set(DCP8) - {"front", "scores", "topk", "attention", "tail", "joint"}
     why = f"no launch {sorted(unknown)}" if unknown else None
     why = why or host.refusal(
         DCP8,

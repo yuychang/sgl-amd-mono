@@ -28,6 +28,7 @@ HOOKED = (
     "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm",
 )
 SGLANG_READS = {
+    "srt/layers/quantization/unquant_hip.py": ("a16w16_linear",),
     "srt/layers/attention/dsa/dsa_indexer_hip.py": ("fp4_topk_paged",),
     "srt/layers/attention/dsa/dsa_backend_hip.py": ("forward_triton_dcp_partial",),
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
@@ -61,6 +62,8 @@ def refusal(
     """Why these DSA attentions cannot run the launches, or None; the same on every rank."""
     from importlib import import_module
 
+    if "joint" in names and "front" not in names:
+        return "joint requires front"
     for name in HOOKED:
         if f'"{HOOK}"' not in inspect.getsource(import_module(name)):
             return f"{name} takes no plugin launches"
@@ -188,8 +191,9 @@ class Front:
     SGLang asks for the three outputs at three places. ``query`` returns [q_b | wq_b] with only wq_b's columns
     written; the top-k that must follow writes the others and the absorbed heads, which ``absorbed`` hands over."""
 
-    def __init__(self, topk: TopK) -> None:
+    def __init__(self, topk: TopK, joint: bool = False) -> None:
         self.topk = topk
+        self.joint = dcp8.joint_ops().joint_select if joint else None
         self._tiled: dict[int, torch.Tensor] = {}  # by the weight's address
         self._open = self._absorbed = None
 
@@ -202,7 +206,7 @@ class Front:
         ``tile_bmm96_weight``."""
         self._none_open("another query")
         if (
-            q.shape[0] not in FRONT_ROWS
+            (q.shape[0] not in FRONT_ROWS and not (self.joint and q.shape[0] in range(48, 109, 6)))
             or w_kc_tiled is None
             or w_kc_tiled.shape != (HEADS, LATENT // 16, NOPE // 32, 4, 16, 8)
             or q.shape[1:] != (Q_LORA,)
@@ -214,6 +218,12 @@ class Front:
             or not dcp8.ops().front_fits()
         ):
             return None
+        if q.shape[0] not in FRONT_ROWS:
+            from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+
+            projected = a16w16_linear(q, weight)
+            self._open = projected, w_kc_tiled
+            return projected
         tiled = self._tiled.get(weight.data_ptr())
         if tiled is None:
             # made by the forwards SGLang runs ahead of a graph's capture: a graph would make it at every replay
@@ -242,7 +252,8 @@ class Front:
         operands, self._open = self._open, None
         self._absorbed = logits.new_empty((rows, HEADS, LATENT), dtype=torch.bfloat16)
         return self.topk.launch(
-            dcp8.ops().front_select, logits, local_lens, global_lens, page_table, page_size, out_len,
+            self.joint if len(operands) == 2 else dcp8.ops().front_select,
+            logits, local_lens, global_lens, page_table, page_size, out_len,
             *operands, self._absorbed,
         )  # fmt: skip
 
@@ -434,5 +445,5 @@ def build(
         ", ".join(f"{n} ({s.nbytes / 2**20:.1f} MiB)" for n, s in steps.items()),
     )
     if "front" in names:
-        steps["front"] = Front(steps["topk"])
+        steps["front"] = Front(steps["topk"], joint="joint" in names and tokens == 6)
     return DsaLaunches(attention=attention, **steps)

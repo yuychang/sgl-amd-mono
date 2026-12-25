@@ -236,6 +236,9 @@ DCP8_DEVICE void publish_row(const OwnKeys& own_keys, int n_own, const OwnCandid
 DCP8_DEVICE void exchange_barrier(const Params& p, int row, uint32_t flag) {
   const int tid = threadIdx.x;
   // The signaling wave must not release before the other waves finish their stores.
+#ifdef DCP8_JOINT_SELECT
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
   __syncthreads();
   if (tid < kWorld && tid != p.rank) {
     const int base = kFlagBase + row * kWorld;
@@ -491,6 +494,9 @@ select_chunk(const Params& p, const LocalParams& q, int row, int c, int nch, uin
         op[e] = i < 0 ? -1 : (begin + i) * kWorld + p.rank;
       });
   // the signaling wave must not release before the other waves finish their stores
+#ifdef DCP8_JOINT_SELECT
+  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+#endif
   __syncthreads();
   if (threadIdx.x == 0)
     __hip_atomic_store(&q.chunk_flags[row * kMaxChunks + c], flag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);

@@ -1091,6 +1091,7 @@ class Wide:
         self.cols = slice(rank * SL, (rank + 1) * SL)
         self.kda_ready = False
         self.expert_w, self.expert_bufs = {}, None  # OPT_EXPERTS: _expert_operands
+        self.expert_scales_pending = bool(_layer_opt() & OPT_EXPERTS)
         _say(
             f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {len(dsa_idx)} dsa_post layers"
             + (f" ({dsa_idx[0]} .. {dsa_idx[-1]})" if dsa_idx else "")
@@ -1552,8 +1553,37 @@ class Wide:
         if not (sortv and sortv["kind"] == "aux16" and ex.MIN_ROWS <= b <= ex.MAX_ROWS):
             return 0
         w, shared = self._expert_operands(next(iter(self.layers.values())))
-        ex.run(bufs["lat"][:b], sortv, w, bufs["lat_p"][1][:b], shared)
+        ex.run(bufs["lat"][:b], sortv, w, bufs["lat_p"][1][:b], shared, pre_pool=True)
         return 1
+
+    def _prepare_expert_scales(self):
+        from sgl_amd_mono.kimi_k31.gfx950 import experts as ex
+
+        if not ex.PACK_SCALES:
+            return
+        if not any(ex.small_enabled(size) for size in self.buckets):
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("expert scale preparation requires eager graph warmup")
+        local = set()
+        for layer in (*self.layers.values(), *self.dsa_layers.values()):
+            packed, valid = ex.pack_scales(ex.weights(layer.moe))
+            if valid.item():
+                local.add(layer.i)
+                self.expert_w[layer.i] = packed
+            else:
+                self.expert_w[layer.i] = packed[:4]
+        common = set(_gather_rank_sets(self.group, local, intersect=True))
+        nbytes = 0
+        for index in self.expert_w:
+            if index not in common:
+                self.expert_w[index] = self.expert_w[index][:4]
+            else:
+                nbytes += sum(t.nbytes for t in self.expert_w[index][4:])
+        _say(
+            f"lossless expert scales: {len(common)}/{len(self.expert_w)} layers, "
+            f"{nbytes} bytes copied, original scales on {sorted(self.expert_w.keys() - common)}"
+        )
 
     def warmup(self, buckets=None):
         """Compile every non-capture variant of every bucket by launching it once on
@@ -1986,6 +2016,9 @@ class Wide:
         assert L == self.L and rows % L == 0, (rows, L, self.L)
         captures = set(m.dspark_layers_to_capture or ())
         capture_stream = _capture_stream(m) if captures else "attn_res"
+        if self.expert_scales_pending:
+            self._prepare_expert_scales()
+            self.expert_scales_pending = False
         if not getattr(self, "_said", False):
             self._said = True
             _say(

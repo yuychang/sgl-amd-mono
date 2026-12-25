@@ -3,6 +3,7 @@
 SGLang finds it."""
 
 import re
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -205,6 +206,35 @@ def test_the_topk_after_a_query_fills_its_other_outputs(front, ops):
     # one tiled copy a weight
     _query(front, 8, weight)
     assert ops.launched[-1][1][1] is tiled and front.nbytes == 2 * weight.numel()
+
+
+def test_joint_reuses_the_merged_query_and_returns_absorbed_heads_once(ops, monkeypatch):
+    def joint(*args):
+        ops.launched.append(("joint", args))
+
+    def project(query, weight):
+        return query.new_empty((query.shape[0], weight.shape[0]))
+
+    monkeypatch.setattr(dcp8, "joint_ops", lambda: SimpleNamespace(joint_select=joint))
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.quantization.unquant_hip",
+        SimpleNamespace(a16w16_linear=project),
+    )
+    front = host.Front(host.TopK(None, 5, torch.device("cpu")), joint=True)
+    weight = torch.empty(22528, 1536, dtype=BF)
+    for rows in (42, 47, 49, 114):
+        assert _query(front, rows, weight) is None
+    for rows in range(48, 109, 6):
+        projected = _query(front, rows, weight)
+        assert projected.shape == (rows, 22528)
+        slots = front.select(**_topk_step(rows, 300))
+        name, args = ops.launched.pop()
+        assert name == "joint" and args[8] is slots
+        assert args[15] is projected and args[16] is W_KC
+        assert front.absorbed() is args[17]
+        assert args[17].shape == (rows, 96, 512) and front.absorbed() is None
+    assert not front.nbytes and not ops.launched
 
 
 def test_the_tiles_hold_the_operands_of_the_kernels_mfmas():

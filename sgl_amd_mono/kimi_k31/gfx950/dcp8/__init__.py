@@ -19,7 +19,7 @@ def sources() -> dict[str, str]:
     return {
         p.name: p.read_text()
         for p in sorted(here.iterdir())
-        if p.suffix in (".hip", ".h")
+        if p.suffix in (".hip", ".h") and p.name != "joint.hip"
     }
 
 
@@ -29,3 +29,12 @@ def ops():
     from sgl_amd_mono.common.hip_ext import load
 
     return load("sgl_amd_mono_k31_dcp8", sources(), ARCH)
+
+
+@functools.cache
+def joint_ops():
+    from sgl_amd_mono.common.hip_ext import load
+
+    files = {name: code for name, code in sources().items() if name.endswith(".h")}
+    files["joint.hip"] = Path(__file__).with_name("joint.hip").read_text()
+    return load("sgl_amd_mono_k31_joint", files, ARCH)

@@ -7,6 +7,7 @@ or done before the first down tile can wait for it. The launch reads the sort of
 """
 
 import functools
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -31,6 +32,12 @@ SGLANG_READS = {
 }
 
 SOURCES = kernel_sources(__name__)
+_MODE = os.environ.get("SGLANG_AMD_MONO_K31_SMALL_EXPERTS", "0")
+PACK_SCALES = _MODE == "packed"
+
+
+def small_enabled(rows):
+    return _MODE in ("1", "packed") and rows in (36, 42, 48, 54, 60, 66, 72)
 
 
 def tile_order(rows):
@@ -54,9 +61,13 @@ def grid(rows, topk):
 
 
 @functools.cache
-def build(group, ahead, sources=SOURCES):
+def build(group, ahead, sources=SOURCES, *, small=False, packed_scales=False):
     """The launcher of one ``tile_order``."""
     name = f"k31_experts_xcd{group}{'_ahead' if ahead else ''}"
+    if small:
+        name += "_small"
+    if packed_scales:
+        name += "_packed"
 
     @fx.struct
     class Lds1:
@@ -90,6 +101,7 @@ def build(group, ahead, sources=SOURCES):
         n: Int32,
         slots1: Int32,
     ):
+        _ = sources
         tid, slot = Int32(gpu.thread_id("x")), Int32(gpu.block_id("x"))
         lane, wave = tid % 64, rocdl.readfirstlane(T.i32, tid // 64)
         blocks = ex._udiv(ex._global(num_valid, T.i32)[Int32(0)], ex.BM)
@@ -118,6 +130,7 @@ def build(group, ahead, sources=SOURCES):
                     lane,
                     wave,
                     ahead,
+                    packed_scales,
                 )
                 ex.gate_up_done(tid, ready, tile)
         else:
@@ -125,6 +138,15 @@ def build(group, ahead, sources=SOURCES):
             if slot2 < blocks * Int32(ex.N2):
                 block, ncol = ex.down_slot(slot2, blocks)
                 at, top_up = ex.ready_at(ready, block), ex.top_up(ncol)
+                if const_expr(small):
+                    source_row = (
+                        block * Int32(ex.BM)
+                        + (wave % Int32(2)) * Int32(8)
+                        + lane // Int32(8)
+                    )
+                    active = ex._global(row_of, T.i32)[source_row] < rows
+                else:
+                    active = None
                 ex.wait_ready(at)
                 ex.down_tile(
                     Int32(fx.ptrtoint(lds2.buf.ptr)),
@@ -144,6 +166,9 @@ def build(group, ahead, sources=SOURCES):
                     max_blocks,
                     k,
                     n,
+                    active,
+                    small,
+                    packed_scales,
                 )
                 ex.down_done(tid, at, top_up)
 
@@ -254,6 +279,27 @@ def weights(moe):
     return w
 
 
+def _pack_scale_words(matrix, destination):
+    words = matrix.view(torch.int32).reshape(-1)
+    destination.copy_((words & 0x0F0F) | ((words >> 12) & 0xF0F0))
+    packed = destination.to(torch.int32) & 0xFFFF
+    decoded = ((packed | (packed << 12)) & 0x0F0F0F0F) | 0x70707070
+    return torch.all(decoded == words)
+
+
+def pack_scales(operands):
+    """Build a second, lossless scale view or flag the layer for the ordinary load."""
+    gate, down = operands[1], operands[3]
+    sizes = ex.E * ex.WS_WORDS, ex.E * ex.LAT * 4
+    for matrix, count in zip((gate, down), sizes):
+        if matrix.element_size() != 1 or matrix.numel() != count * 4:
+            raise ValueError("expected shuffled K3.1 E8M0 scale storage")
+    storage = torch.empty(sum(sizes), device=gate.device, dtype=torch.int16)
+    first, second = storage.split(sizes)
+    valid = _pack_scale_words(gate, first) & _pack_scale_words(down, second)
+    return (*operands, first, second), valid
+
+
 def launch_args(lat, sort, w, out, bufs):
     """The launcher's arguments but the stream: ``lat`` bf16 [rows, LAT], ``sort`` the wide launch's "aux16" views,
     ``w`` from ``weights``, ``out`` bf16 [rows, LAT], zeroed."""
@@ -290,9 +336,15 @@ def launch_args(lat, sort, w, out, bufs):
     )
 
 
-def run(lat, sort, w, out, bufs):
+def run(lat, sort, w, out, bufs, *, pre_pool=False):
     """The routed experts of the step ``sort`` was made for, added into ``out``."""
-    launch = build(*tile_order(lat.shape[0]))
+    if not pre_pool and small_enabled(lat.shape[0]):
+        packed_scales = len(w) == 6
+        launch = build(1, True, small=True, packed_scales=packed_scales)
+        w = (w[0], w[4], w[2], w[5]) if packed_scales else w
+    else:
+        launch = build(*tile_order(lat.shape[0]))
+        w = w[:4]
     _run_compiled(
         launch, *launch_args(lat, sort, w, out, bufs), torch.cuda.current_stream()
     )

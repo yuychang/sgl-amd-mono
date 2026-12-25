@@ -82,3 +82,67 @@ def test_launch_arguments() -> None:
     assert a[16:] == (rows, ly["nblk"], ex.INTER, ex.LAT, slots1, workgroups)
     assert bufs.inter.numel() == ly["maxp"] * ex.INTER
     assert bufs.ready.numel() == ly["nblk"] * ex.READY_STRIDE
+
+
+def test_packed_scales_are_lossless_or_refused() -> None:
+    codes = torch.arange(65536, dtype=torch.int32)
+    words = ((codes | (codes << 12)) & 0x0F0F0F0F) | 0x70707070
+    destination = torch.empty_like(codes, dtype=torch.int16)
+    matrix = words.view(torch.uint8).view(-1, 4)
+    assert experts._pack_scale_words(matrix, destination)
+    assert torch.equal(destination.to(torch.int32) & 0xFFFF, codes)
+    for invalid in (0, 111, 128, 255):
+        matrix[-1, 3] = invalid
+        assert not experts._pack_scale_words(matrix, destination)
+
+
+def test_packing_uses_the_intersection(monkeypatch) -> None:
+    layers = [SimpleNamespace(i=index, moe=_moe()) for index in range(3)]
+    runner = SimpleNamespace(
+        layers={0: layers[0], 1: layers[1]},
+        dsa_layers={2: layers[2]},
+        expert_w={},
+        group=None,
+        buckets=[36, 42],
+    )
+
+    def pack(operands):
+        valid = operands[0] is not layers[1].moe.experts.w13_weight
+        return (*operands, operands[1], operands[3]), torch.tensor(valid)
+
+    def agree(group, items, *, intersect):
+        assert intersect and items == {0, 2}
+        return [2]
+
+    monkeypatch.setattr(experts, "PACK_SCALES", True)
+    monkeypatch.setattr(experts, "_MODE", "packed")
+    monkeypatch.setattr(experts, "pack_scales", pack)
+    monkeypatch.setattr(wide, "_gather_rank_sets", agree)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="eager graph warmup"):
+        wide.Wide._prepare_expert_scales(runner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    wide.Wide._prepare_expert_scales(runner)
+    assert [len(runner.expert_w[index]) for index in range(3)] == [4, 4, 6]
+
+
+def test_small_launch_routing(monkeypatch) -> None:
+    received = []
+    weights = tuple(range(6))
+    monkeypatch.setattr(experts, "build", lambda *args, **kwargs: kwargs)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(experts, "launch_args", lambda lat, sort, operands, out, bufs: (operands,))
+    monkeypatch.setattr(experts, "_run_compiled", lambda *args: received.append(args))
+    for mode in ("0", "1", "packed"):
+        monkeypatch.setattr(experts, "_MODE", mode)
+        for rows in ROWS:
+            lat = SimpleNamespace(shape=(rows, ex.LAT))
+            for pre_pool in (True, False):
+                source = weights if mode == "packed" else weights[:4]
+                experts.run(lat, None, source, None, None, pre_pool=pre_pool)
+                flags, operands, _ = received.pop()
+                small = not pre_pool and mode != "0" and rows in range(36, 73, 6)
+                packed = small and mode == "packed"
+                assert flags.get("small", False) == small
+                assert flags.get("packed_scales", False) == packed
+                assert operands == ((0, 4, 2, 5) if packed else weights[:4])

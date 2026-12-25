@@ -306,6 +306,15 @@ def down_done(tid, addr, n):
 # ---- gate/up
 
 
+def _expand_scale(resource, offset):
+    encoded = bo.buffer_load(
+        resource, offset, vec_width=1, dtype=T.i16, cache_modifier=CM_NT
+    )
+    packed = Int32(fx.Uint16(encoded))
+    spread = packed | (packed << Int32(12))
+    return (spread & Int32(0x0F0F0F0F)) | Int32(0x70707070)
+
+
 @flyc.jit
 def gate_up_tile(
     lds,
@@ -323,6 +332,7 @@ def gate_up_tile(
     lane,
     wave,
     ahead,
+    packed_scales,
 ):
     """Gate/up tile ``tile`` (``gate_up_slot``) of a launch with ``rows`` token rows and ``blocks`` blocks.
 
@@ -362,6 +372,8 @@ def gate_up_tile(
     base = (e * Int32(WS_WORDS) + pair * Int32(896)) * Int32(4)
     ws_base = rocdl.readfirstlane(T.i32, base)
     ws_base_hi = ws_base + Int32(4096)
+    if const_expr(packed_scales):
+        compact_gate = _rsrc(w13_scale, E * WS_WORDS * 2)
 
     atoms = _mma_atoms()
     acc = [fx.make_rmem_tensor(four, Float32) for _ in range(2)]
@@ -479,13 +491,17 @@ def gate_up_tile(
             )
 
     def w_scale_load(slot, step):
-        v = (quad16 * Int32(16) + lane16) * Int32(4)
-        hi = step // 16
-        src = fx.slice(
-            ws_tiles, (None, (v + Int32((step - hi * 16) * 256)) // Int32(4))
-        )
-        s = ws_base if hi == 0 else ws_base_hi
-        ws[slot] = _copy_reg(ws_atom, src, 1, Int32, soffset=s // Int32(4)).load()[0]
+        if const_expr(packed_scales):
+            offset = e * Int32(WS_WORDS) + pair * Int32(896) + Int32(step * 64) + lane
+            ws[slot] = _expand_scale(compact_gate, offset)
+        else:
+            v = (quad16 * Int32(16) + lane16) * Int32(4)
+            hi = step // 16
+            src = fx.slice(
+                ws_tiles, (None, (v + Int32((step - hi * 16) * 256)) // Int32(4))
+            )
+            s = ws_base if hi == 0 else ws_base_hi
+            ws[slot] = _copy_reg(ws_atom, src, 1, Int32, soffset=s // Int32(4)).load()[0]
 
     def mma(slot, a, a_scale, j):
         for k in range_constexpr(2):
@@ -675,16 +691,21 @@ def down_tile(
     max_blocks,
     k,
     n,
+    active,
+    small,
+    packed_scales,
 ):
     """Down tile (``block``, ``ncol``) of ``down_slot``, its block's gate/up tiles in (``wait_ready``).
 
     ``lds``: address of ``LDS2`` bytes, 16-aligned. ``ids`` int32, ``weights`` f32: a sorted row's (slot << 24) |
     token row and its routing weight. ``out`` bf16 [rows, LAT]. ``k`` and ``n``: INTER and LAT as launch arguments.
     """
+    if const_expr(small):
+        k, n = Int32(INTER), Int32(LAT)
     inter_bytes = fx.Int64(max_blocks) * fx.Int64(BM) * fx.Int64(_udiv(k, 1))
     row0 = block * Int32(BM)
     for step in range_constexpr(STEPS2):
-        _inter_to_lds(lds, inter, inter_bytes, step, row0, lane, wave, _udiv(k, 1))
+        _inter_to_lds(lds, inter, inter_bytes, step, row0, lane, wave, _udiv(k, 1), active)
     rocdl.sched_barrier(0)
 
     k = Int32(k)
@@ -734,10 +755,23 @@ def down_tile(
             src = w_views[j][quad16, lane16, Int32(step), 0, None]
             fx.copy(w_atom, src, dst[j])
 
+    if const_expr(packed_scales):
+        compact_down = _rsrc(w2_scale, E * LAT * 8)
+
     def scales_load(chunk):
         at = _udiv(Int32(chunk * 2), Int32(2))
         for i in range_constexpr(2):
-            fx.copy(s_atom, w_scales[i][quad16, lane16, at, None], ws[chunk][i])
+            if const_expr(packed_scales):
+                offset = (
+                    e * expert_words
+                    + (pair0 + Int32(i)) * chunk_words
+                    + at * Int32(64)
+                    + lane
+                )
+                decoded = _expand_scale(compact_down, offset)
+                ws[chunk][i].store(Vector.from_elements([decoded], Int32))
+            else:
+                fx.copy(s_atom, w_scales[i][quad16, lane16, at, None], ws[chunk][i])
         s = fx.make_fragment_like(s_frag)
         at = _udiv(Int32(chunk * 2), Int32(2))
         fx.copy(as_atom, a_scales[quad16, lane16, at, None], s)
@@ -760,15 +794,30 @@ def down_tile(
 
     w_load(cur, 0)
     scales_load(0)
+    if const_expr(small):
+        i32_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), Int32)
+        ids, out = _elem_buffer(ids), _elem_buffer(out)
+        packed = [
+            _load1(i32_atom, ids, at_row[index], Int32)
+            for index in range_constexpr(2)
+        ]
     rocdl.sched_barrier(0)
     gpu.barrier()
     f32_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), Float32)
+    if const_expr(small):
+        early_weights = [
+            _load1(f32_atom, weight, row0 + quad16 * 4 + index, Float32)
+            for index in range(4)
+        ]
     sums = _shared(lds, T.bf16, 2)
 
     def sum_to_lds(j):
         """Accumulator ``j``, its rows times their weights, as bf16 in LDS (over the intermediate, all read)."""
         row = Int32(0) + quad16 * 4
-        wr = [_load1(f32_atom, weight, row0 + row + i, Float32) for i in range(4)]
+        if const_expr(small):
+            wr = early_weights
+        else:
+            wr = [_load1(f32_atom, weight, row0 + row + i, Float32) for i in range(4)]
         col = wave * 64 + j * 16 + lane16
         v = Vector(acc[j].load())
         for i in range_constexpr(0, 4, 2):
@@ -822,9 +871,10 @@ def down_tile(
     gpu.barrier()
 
     col0 = Int32(gpu.thread_id("x")) % 32 * 2
-    i32_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), Int32)
-    ids, out = _elem_buffer(ids), _elem_buffer(out)
-    packed = [_load1(i32_atom, ids, at_row[r], Int32) for r in range_constexpr(2)]
+    if const_expr(not small):
+        i32_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), Int32)
+        ids, out = _elem_buffer(ids), _elem_buffer(out)
+        packed = [_load1(i32_atom, ids, at_row[r], Int32) for r in range_constexpr(2)]
     got = [
         [
             _shared_vec(
@@ -853,7 +903,7 @@ def _add_row(out, token, got, rows, n, ncol, col0):
             fx.copy(atom, r, out[None, at + fx.Int64(s * 64)])
 
 
-def _inter_to_lds(lds, inter, nbytes, step, row0, lane, wave, k_bytes):
+def _inter_to_lds(lds, inter, nbytes, step, row0, lane, wave, k_bytes, active):
     """K step ``step`` of the wave's 8 rows of the intermediate straight into LDS."""
     row_lane, first = lane // 8, (wave % Int32(2)) * 8
     col = (lane % 8) * 16
@@ -862,12 +912,14 @@ def _inter_to_lds(lds, inter, nbytes, step, row0, lane, wave, k_bytes):
     at_row = row0 + row + row_lane
     at = (col ^ mask) + at_row * k_bytes
     dst = Int32(step * (BM * BK2)) + row * BK2
-    word = (at + step * BK2).shrui(Int32(2))
+    offset = (at + step * BK2).shrui(Int32(2)) << Int32(2)
+    if active is not None:
+        offset = active.select(offset, Int32(1 << 28))
     fx.rocdl.raw_ptr_buffer_load_lds(
         _rsrc(inter, nbytes),
         _shared(lds + dst, T.i32, 16).llvm_ptr,
         16,
-        word << Int32(2),
+        offset,
         Int32(0),
         0,
         aux=CM_DEV,
