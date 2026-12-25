@@ -36,6 +36,8 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     _arrive_all,
     _push_band_flag,
     dev_emit,
+    peer_ready,
+    peer_shuffle,
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
@@ -47,6 +49,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
     w_preload,
 )
 from sgl_amd_mono.kimi_k31.opt import (
+    OPT_DSA_PEER,
     OPT_GRAM_CACHE,
     OPT_NORM_AHEAD,
     OPT_PAD_SKIP,
@@ -381,6 +384,13 @@ def dsa_post(
         v: fx.Array[fx.Int64, TL_POINTS, 16]
 
     cfg_tag = "_".join("x".join(map(str, g.key())) for g in gems)
+    direct = bool(
+        opt & OPT_DSA_PEER
+        and 64 < m <= 108
+        and go.ks == 1
+        and go.bm * go.bn % (THREADS * 8) == 0
+        and o_fmt == wfmt.BF16
+    )
     name = (
         f"k31_dsa_post_m{m}_{cfg_tag}_n{nf}_m{nvb_m}of{nbk}_l{launches}_hb{half}"
         + (("_tls" if timeline == "slots" else "_tl") if timeline else "")
@@ -388,6 +398,7 @@ def dsa_post(
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + (f"_opt{opt_tag}" if opt_tag else "")
+        + ("_peer" if direct else "")
         + (f"_gc{gram_cached}" if gram_cached is not None else "")
         + "_pH"
     )
@@ -547,36 +558,41 @@ def dsa_post(
                     lds.ws.ptr,
                     dev_emit(a4.acc_o, H, n0, m, H, False) if go.ks == 1 else None,
                     DEPTH,
-                    None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True),
+                    peer_shuffle(co, SL, n0, m)
+                    if direct
+                    else (None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True)),
                     cl,
                     CM_DEV,
                     wfmt=o_fmt,
                     w_scale=a4.wo_s if const_expr(o_fmt != wfmt.BF16) else None,
                     pad_skip=ps_o,
                 )
-                _arrive_all(
-                    tid,
-                    a4.cnt,
-                    tile,
-                    go.ks,
-                    slot,
-                    CNT_STRIDE,
-                )
-                piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
-                _push_band_flag(
-                    co,
-                    a4.acc_o,
-                    m,
-                    H,
-                    m0 + sk * rb_o,
-                    rb_o,
-                    n0,
-                    go.bn,
-                    go.ks,
-                    "linbf",
-                    SL,
-                    piece,
-                )
+                if const_expr(direct):
+                    peer_ready(co, SL, n0, (m0 // rb_o) * ct_o + (n0 % SL) // go.bn)
+                else:
+                    _arrive_all(
+                        tid,
+                        a4.cnt,
+                        tile,
+                        go.ks,
+                        slot,
+                        CNT_STRIDE,
+                    )
+                    piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
+                    _push_band_flag(
+                        co,
+                        a4.acc_o,
+                        m,
+                        H,
+                        m0 + sk * rb_o,
+                        rb_o,
+                        n0,
+                        go.bn,
+                        go.ks,
+                        "linbf",
+                        SL,
+                        piece,
+                    )
             stamp(timeline, tls, tid, 1)
             # ---- T5: RS + residual, MLP AttnRes seam
             for piece in range(bid, ((m + rb_o - 1) // rb_o) * ct_o, BLOCKS):

@@ -169,6 +169,9 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
     vloc = lds + 4 * L * HD
     ol = lds + 5 * L * HD
     beta = lds + 6 * L * HD
+    parallel = c.get("gate_parallel", False)
+    if const_expr(parallel):
+        gate_scratch = beta + 16
     acc_idx = uniform(ld_i32(a["num_acc"], req)) - 1
     st_idx, st_stride = a["st_idx"], a["st_stride"]
     if const_expr(ring):
@@ -287,22 +290,49 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
                 fx.ptr_store(o, vloc + (j * HD + d))
 
     # gates: f_a [L][128] and beta
-    n_fa = L * HD
-    for i in range_constexpr((n_fa + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, n_fa - 1)
-        got = c["poll"]([(c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1)], wave_agrees=Agrees.OWN_ADDRESS)
-        if tid + THREADS * i < n_fa:
-            fx.ptr_store(f32_of(got[0][0]), fa_l + e)
-    if tid < L:
-        b = sigmoid(
-            f32_of(
-                c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)], wave_agrees=Agrees.OWN_ADDRESS)[0][0]
+    if const_expr(parallel):
+        if tid >= 3 * HD:
+            offset = tid - 3 * HD
+            combined = c["poll"](
+                [
+                    (c["proj"], (req * L + token) * NPROJ + base + offset, 1)
+                    for base in (FA_0, G2_0 + h * HD)
+                    for token in range(L)
+                ],
+                wave_agrees=Agrees.OWN_ADDRESS,
             )
-        )
-        fx.ptr_store(b, beta + tid)
-        if const_expr(ring):
-            if has_c:
-                bo.buffer_store(b, ring_b, h * ring_len + tid)
+            for token in range_constexpr(L):
+                fx.ptr_store(f32_of(combined[token][0]), fa_l + token * HD + offset)
+                fx.ptr_store(
+                    sigmoid(f32_of(combined[L + token][0])),
+                    gate_scratch + token * HD + offset,
+                )
+            if offset < L:
+                beta_in = c["poll"](
+                    [(c["proj"], (req * L + offset) * NPROJ + BETA_0 + h, 1)],
+                    wave_agrees=Agrees.OWN_ADDRESS,
+                )
+                beta_val = sigmoid(f32_of(beta_in[0][0]))
+                fx.ptr_store(beta_val, beta + offset)
+                if has_c:
+                    bo.buffer_store(beta_val, ring_b, h * ring_len + offset)
+    else:
+        n_fa = L * HD
+        for i in range_constexpr((n_fa + THREADS - 1) // THREADS):
+            e = fx.min(tid + THREADS * i, n_fa - 1)
+            got = c["poll"]([(c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1)], wave_agrees=Agrees.OWN_ADDRESS)
+            if tid + THREADS * i < n_fa:
+                fx.ptr_store(f32_of(got[0][0]), fa_l + e)
+        if tid < L:
+            b = sigmoid(
+                f32_of(
+                    c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)], wave_agrees=Agrees.OWN_ADDRESS)[0][0]
+                )
+            )
+            fx.ptr_store(b, beta + tid)
+            if const_expr(ring):
+                if has_c:
+                    bo.buffer_store(b, ring_b, h * ring_len + tid)
     gpu.barrier()
     _fine(c, "kd conv")
     t = fx.min(lane % 16, L - 1)
@@ -406,18 +436,26 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
         x1 = fx.ptr_load(ol + (j * HD + 64 + lane))
         ss = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
         rr_ = hw_rsq(ss * fx.Float32(1.0 / HD) + fx.Float32(c["onorm_eps"]))
-        g2 = c["poll"](
-            [
-                (c["proj"], (req * L + j) * NPROJ + G2_0 + h * HD + lane + 64 * u, 1)
-                for u in range(2)
-            ],
-            wave_agrees=Agrees.OWN_ADDRESS,
-        )
+        if const_expr(parallel):
+            activations = [
+                fx.ptr_load(gate_scratch + j * HD + lane + 64 * part)
+                for part in range(2)
+            ]
+        else:
+            g2 = c["poll"](
+                [
+                    (c["proj"], (req * L + j) * NPROJ + G2_0 + h * HD + lane + 64 * u, 1)
+                    for u in range(2)
+                ],
+                wave_agrees=Agrees.OWN_ADDRESS,
+            )
         if wave + WAVES * jj < L:
             on_w, core_out = a["on_w"], rsrc(a["core_out"])
             for u, x in ((0, x0), (1, x1)):
                 e = lane + 64 * u
-                y = x * rr_ * ld_bf(on_w, e) * sigmoid(f32_of(g2[u][0]))
+                y = x * rr_ * ld_bf(on_w, e) * (
+                    activations[u] if parallel else sigmoid(f32_of(g2[u][0]))
+                )
                 bo.buffer_store(
                     y.to(fx.BFloat16),
                     core_out,

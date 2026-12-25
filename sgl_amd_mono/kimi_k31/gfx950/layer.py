@@ -44,6 +44,8 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     _arrive_all,
     _push_band_flag,
     dev_emit,
+    peer_ready,
+    peer_shuffle,
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
@@ -63,6 +65,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_POLL_APART,
     OPT_POLL_FENCE,
     OPT_KDA_AHEAD,
+    OPT_KDA_PEER_GATE,
     OPT_NORM_AHEAD,
     OPT_PAD_SKIP,
     OPT_ROUTER_TILES,
@@ -472,6 +475,22 @@ def kda_layer(
         and kda_base + n_k <= BLOCKS
     )
     kda_base = kda_base if kda_ahead else 0
+    direct = bool(
+        opt & OPT_KDA_PEER_GATE
+        and L == 6
+        and 64 < m <= 108
+        and go.ks == 1
+        and go.bm * go.bn % (THREADS * 8) == 0
+        and o_fmt == wfmt.BF16
+        and n_k <= BLOCKS
+        and ring
+        and not state_bf16
+        and not ip_regs
+        and split == 1
+    )
+    if direct:
+        kda_ahead = True
+        kda_base = 0
     # opt: more head tasks than CTAs (n_k > BLOCKS) put a second head behind the first on CTAs 0 .. n_k - BLOCKS - 1,
     # and o_proj waits for it, while in_proj leaves BLOCKS - n_i CTAs idle. With the bit those CTAs take in_proj
     # tasks too: the column tiles that heads 0 .. n_e - 1 read (q, k, v, g2 of each; f_a and beta, which every head
@@ -549,6 +568,8 @@ def kda_layer(
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
     kwl = kdaw.ahead_floats(L, split) if head_ahead else kdaw.lds_floats(L)
+    if direct:
+        kwl += L * k1.HD
     rxw, rww = ip_reg.lds_words(m, gi.bm, kti, x_direct) if ip_regs else (1, 1)
 
     @fx.struct
@@ -648,6 +669,7 @@ def kda_layer(
         + ("_sb" if state_bf16 else "")
         + ("_nr" if not ring else "")
         + (f"_o{opt_tag}" if opt_tag else "")
+        + ("_peer_gate" if direct else "")
         + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
         + "_cs_pH_rp"
     )
@@ -1240,6 +1262,7 @@ def kda_layer(
                     "kdone": kdone,
                     "state_bf16": state_bf16,
                     "ring": ring,
+                    "gate_parallel": direct,
                 }
             )
             if const_expr(heads_early):
@@ -1312,7 +1335,9 @@ def kda_layer(
                     lds.ws.ptr,
                     dev_emit(a4.acc_o, H, n0, m, H, False) if go.ks == 1 else None,
                     DEPTH,
-                    None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True),
+                    peer_shuffle(co, SL, n0, m)
+                    if direct
+                    else (None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True)),
                     cl,
                     CM_DEV,
                     wfmt=o_fmt,
@@ -1321,30 +1346,33 @@ def kda_layer(
                     pad_skip=ps_o,
                 )
                 mf._fine(cf, "op mma")
-                _arrive_all(
-                    tid,
-                    a4.cnt + fx.Int64(4 * CNT_STRIDE * cnt_o),
-                    tile,
-                    go.ks,
-                    slot,
-                    CNT_STRIDE,
-                )
-                mf._fine(cf, "op arr")
-                piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
-                _push_band_flag(
-                    co,
-                    a4.acc_o,
-                    m,
-                    H,
-                    m0 + sk * rb_o,
-                    rb_o,
-                    n0,
-                    go.bn,
-                    go.ks,
-                    "linbf",
-                    SL,
-                    piece,
-                )
+                if const_expr(direct):
+                    peer_ready(co, SL, n0, (m0 // rb_o) * ct_o + (n0 % SL) // go.bn)
+                else:
+                    _arrive_all(
+                        tid,
+                        a4.cnt + fx.Int64(4 * CNT_STRIDE * cnt_o),
+                        tile,
+                        go.ks,
+                        slot,
+                        CNT_STRIDE,
+                    )
+                    mf._fine(cf, "op arr")
+                    piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
+                    _push_band_flag(
+                        co,
+                        a4.acc_o,
+                        m,
+                        H,
+                        m0 + sk * rb_o,
+                        rb_o,
+                        n0,
+                        go.bn,
+                        go.ks,
+                        "linbf",
+                        SL,
+                        piece,
+                    )
             stamp(timeline, tls, tid, 6)
             # ---- T5: RS + residual, MLP seam
             for piece in range(bid, ((m + rb_o - 1) // rb_o) * ct_o, BLOCKS):

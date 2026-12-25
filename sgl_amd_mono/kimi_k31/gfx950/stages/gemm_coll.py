@@ -125,6 +125,38 @@ def dev_emit(out, ldo, n0, m, n, f32):
     return emit
 
 
+def peer_shuffle(context, width, start, rows):
+    owner = start // width
+    target = rsrc(context["rs_of"](owner).value, TP * rows * width * 2)
+    base = context["rank"] * rows * width + start - owner * width
+
+    def store(row, col, values):
+        words = [
+            bf16_pair(values[index], values[index + 1]).bitcast(fx.Int32)
+            for index in range(0, 8, 2)
+        ]
+        bo.buffer_store(
+            fx.Vector.from_elements(words, fx.Int32),
+            target,
+            (base + row * width + col) // 2,
+            mask=row < rows,
+            cache_modifier=CM_SYS,
+        )
+
+    return 8, store
+
+
+@flyc.jit
+def peer_ready(context, width, start, piece):
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if context["tid"] == 0:
+        context["put"](
+            context["fl_of"](start // width), context["rank"] * BLOCKS + piece, fx.Int32(1)
+        )
+    coll.issued(context)
+
+
 @flyc.jit
 def _push_tile(c, acc, m, n, m0, rb, n0, bn, ks, mode, sl):
     """Read rows m0 .. m0 + rb of the finished tile at column n0 (bn wide) and push
