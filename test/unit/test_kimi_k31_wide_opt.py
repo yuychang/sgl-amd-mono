@@ -8,6 +8,67 @@ import torch
 from sgl_amd_mono.kimi_k31 import opt, wide
 
 
+def test_fixed_peer_regions_across_layers(monkeypatch) -> None:
+    from sgl_amd_mono.kimi_k31.gfx950 import layer
+    from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front
+
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_OPT", str(opt.WIDE_OPT | opt.OFF_OPT))
+    host = object.__new__(wide.Wide)
+    for tokens in (6, 8):
+        host.L = tokens
+        for rows in range(2 * tokens, 109, tokens):
+            cfg = host._cfg(rows)
+            reference = layer.plan(rows, cfg, tokens, 8, 8, moe_front.NF, capture=True)[0]
+            for valid in range(1, 9):
+                for write in range(1 + int(valid < 8)):
+                    plan = layer.plan(
+                        rows, cfg, tokens, valid, valid + write, moe_front.NF, capture=True, layout_nbk=8
+                    )[0]
+                    assert plan.peer_offsets == reference.peer_offsets
+                    assert plan.scratch_offsets == reference.scratch_offsets
+
+
+def test_narrow_scratch_windows() -> None:
+    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer, layer, runner
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda, mla_pre
+
+    windows = runner.scratch_windows(range(1, 9))
+    end = 0
+    for (kind, rows, blocks), (start, stop) in windows.items():
+        assert end <= start < stop and start % 256 == 0
+        if kind == layer.K2Build:
+            assert stop - start >= kda_layer.scratch_alloc_bytes()
+        elif kind == kda.KdaPreBuild:
+            key = kind(rows, rows, blocks, False, rows + kda.CONV_W - 1)
+            assert stop - start >= kda.scratch_bytes(key)
+        else:
+            assert kind == mla_pre.MlaPreBuild
+            assert stop - start >= mla_pre.scratch_bytes(kind(tokens=rows, nblocks=blocks))
+        end = stop
+    assert len(windows) == 3 * 8 * 9
+
+
+def test_narrow_bank_transition(monkeypatch) -> None:
+    from sgl_amd_mono.kimi_k3.gfx950 import layer, runner
+
+    def buffer(size, group, rank, count, device):
+        return SimpleNamespace(
+            bytes=torch.empty(size, dtype=torch.uint8, device=device), addresses=None
+        )
+
+    monkeypatch.setattr(runner, "PeerBuffer", buffer)
+    for rows in (6, 8):
+        previous = layer.K2Build(tokens=rows, nblocks=1)
+        current = layer.K2Build(tokens=rows, nblocks=2, reset=True)
+        start, size = layer.scratch_layout(previous)["ln"]
+        tag = layer.scratch_layout(current)["lnrdy"][0] + 4
+        assert start <= tag < start + size
+        for widths in ((), (rows,)):
+            host = runner.K3MonoRunner(8, 0, None, "cpu", separate_widths=widths)
+            host.launch_args(previous)["scratch"][start : start + size].fill_(1)
+            assert host.launch_args(current)["scratch"][tag].item() == int(not widths)
+
+
 def test_default_option_word_is_every_bit(monkeypatch) -> None:
     """A server runs every option bit but ``OFF_OPT``'s unless ``SGLANG_AMD_MONO_K31_WIDE_OPT`` gives another word
     (0: none)."""

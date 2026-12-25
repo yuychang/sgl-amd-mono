@@ -13,7 +13,32 @@ import torch
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.peer import PeerBuffer
-from sgl_amd_mono.kimi_k3 import MAX_ROWS
+from sgl_amd_mono.kimi_k3 import MAX_BLOCKS, MAX_ROWS
+
+
+def scratch_windows(widths):
+    """Disjoint views for layouts with different boundaries between tagged pairs and raw rows.
+
+    The merged launches use the K2 layout followed by a fixed-capacity K1 layout.
+    """
+    from sgl_amd_mono.kimi_k3.gfx950 import kda_layer, layer
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda, mla_pre
+
+    windows = {}
+    end = 0
+    for rows in widths:
+        for blocks in range(MAX_BLOCKS + 1):
+            pre = kda.KdaPreBuild(rows, rows, blocks, False, rows + kda.CONV_W - 1)
+            mla = mla_pre.MlaPreBuild(tokens=rows, nblocks=blocks)
+            for kind, size in (
+                (type(pre), kda.scratch_bytes(pre)),
+                (type(mla), mla_pre.scratch_bytes(mla)),
+                (layer.K2Build, kda_layer.scratch_alloc_bytes()),
+            ):
+                start = end
+                end += (size + 255) // 256 * 256
+                windows[kind, rows, blocks] = start, end
+    return windows
 
 
 class K3MonoRunner:
@@ -23,7 +48,7 @@ class K3MonoRunner:
     runs a collective, and FlyDSL traces a kernel on its first launch.
     """
 
-    def __init__(self, tp: int, rank: int, group, device) -> None:
+    def __init__(self, tp: int, rank: int, group, device, *, separate_widths=()) -> None:
         from sgl_amd_mono.kimi_k3.gfx950 import kda_layer, layer
         from sgl_amd_mono.kimi_k3.gfx950.stages import moe
 
@@ -37,9 +62,13 @@ class K3MonoRunner:
         # The hand-off mailboxes uncached, as GLM-5.3-Flash's: a consumer reads a
         # line at its home memory, not through the producer XCD's L2. A one-rank
         # peer buffer, never freed while the process lives (see PeerBuffer).
-        self._scratch = PeerBuffer(self.scratch_bytes, group, rank, 1, device)
-        self.scratch = self._scratch.bytes
-        self.scratch.zero_()
+        windows = scratch_windows(separate_widths)
+        total = max((end for _, end in windows.values()), default=self.scratch_bytes)
+        self._scratch = PeerBuffer(total, group, rank, 1, device)
+        storage = self._scratch.bytes
+        storage.zero_()
+        self.scratch = storage[: self.scratch_bytes]
+        self._views = {key: storage[start:end] for key, (start, end) in windows.items()}
         # [the step epoch, the guard block (deadline, error words)]
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         # The MoE launch's task queue. The layer launch takes none -- its ABI
@@ -69,10 +98,15 @@ class K3MonoRunner:
         """
         self.epoch[0].add_(1)
 
-    def launch_args(self) -> dict:
+    def scratch_for(self, key):
+        if not self._views:
+            return self.scratch
+        return self._views[type(key), key.tokens, key.nblocks]
+
+    def launch_args(self, key=None) -> dict:
         """The state every launch takes."""
         return {
-            "scratch": self.scratch,
+            "scratch": self.scratch_for(key),
             "peers": self.peer.addresses,
             "rank": self.rank,
             "epoch": self.epoch,

@@ -59,7 +59,7 @@ def _run(runner, packed, prefix_in, blocks, out, state: dict) -> None:
             out=out,
         ),
         layer=packed.i,
-        **runner.launch_args(),
+        **runner.launch_args(packed.key),
     )
 
 

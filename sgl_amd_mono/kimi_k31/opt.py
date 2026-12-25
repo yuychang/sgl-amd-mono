@@ -92,6 +92,7 @@ OPT_INP_FIT = 1 << 33
 OPT_EXPERTS = 1 << 34
 OPT_KDA_PEER_GATE = 1 << 35
 OPT_DSA_PEER = 1 << 36
+OPT_KDA_FIXED_PEER = 1 << 37
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -127,4 +128,5 @@ OFF_OPT = (
     | OPT_EXPERTS
     | OPT_KDA_PEER_GATE
     | OPT_DSA_PEER
+    | OPT_KDA_FIXED_PEER
 )

@@ -29,7 +29,7 @@ import os
 
 import torch
 
-from sgl_amd_mono.kimi_k31.opt import OPT_BANK_ROW, OPT_EXPERTS
+from sgl_amd_mono.kimi_k31.opt import OPT_BANK_ROW, OPT_EXPERTS, OPT_KDA_FIXED_PEER
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
@@ -1221,6 +1221,7 @@ class Wide:
                         b, cfg, NF, _launch_sort(b), _layer_opt()
                     ),
                     split=self._split(b, L),
+                    layout_nbk=8 if _layer_opt() & OPT_KDA_FIXED_PEER else None,
                 )[0]
                 half, scratch = (
                     max(half, pl.peer_offsets[1]),

@@ -798,12 +798,14 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
     from sgl_amd_mono.kimi_k3.gfx950 import kda_layer_host, kda_run_host
     from sgl_amd_mono.kimi_k3.gfx950.runner import K3MonoRunner
+    from sgl_amd_mono.kimi_k31 import opt, wide
 
     backbone = _backbone(model)
     p = get_parallel()
     device = backbone.layers[0].input_layernorm.weight.device
     # the peer handshake is collective: every rank reaches it here
-    runner = K3MonoRunner(p.tp_size, p.tp_rank, p.tp_group.cpu_group, device)
+    separate = narrow_widths if wide._layer_opt() & opt.OPT_KDA_FIXED_PEER else ()
+    runner = K3MonoRunner(p.tp_size, p.tp_rank, p.tp_group.cpu_group, device, separate_widths=separate)
     runner.set_deadline(ctx.deadline_s)
     layers, batches, runs = {}, {}, {}
     for rows in narrow_widths:
@@ -999,7 +1001,7 @@ def _warmup(runner, packed_layers: dict, rows: int, runs: dict) -> None:
             key, w = packed.mla
             mp.mla_pre_launch(
                 key, prefix=runner.prefix[:rows], blocks=bank(key.nblocks), w=w,
-                out=_mla_outputs(rows, device), scratch=runner.scratch,
+                out=_mla_outputs(rows, device), scratch=runner.scratch_for(key),
                 layer=packed.i, epoch=runner.epoch,
             )  # fmt: skip
         _k2_launch(
@@ -1484,7 +1486,7 @@ def _k2_launch(
         w_up=_up_shard(moe, runner.rank),
         out=out,
         prefix_in=prefix_in,
-        **runner.launch_args(),
+        **runner.launch_args(packed.key),
         # One tag a layer: a layer takes at most one launch in a step.
         layer=128 + packed.i,
     )
@@ -1848,13 +1850,13 @@ class _Built:
         set_written(hidden, forward_batch)
         mp.mla_pre_launch(
             key, prefix=hidden, blocks=bank.block_residual, w=w, out=out,
-            scratch=self.runner.scratch, layer=packed.i, epoch=self.runner.epoch,
+            scratch=self.runner.scratch_for(key), layer=packed.i, epoch=self.runner.epoch,
         )  # fmt: skip
         if key.write_idx >= 0:
             bank._count_write(None)  # the launch wrote the bank row
         off, nbytes = mp.scratch_layout(key)["x"]
         x = (
-            self.runner.scratch[off : off + nbytes]
+            self.runner.scratch_for(key)[off : off + nbytes]
             .view(torch.bfloat16)
             .view(rows, HIDDEN)
         )

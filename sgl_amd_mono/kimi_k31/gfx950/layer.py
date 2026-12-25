@@ -65,6 +65,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_POLL_APART,
     OPT_POLL_FENCE,
     OPT_KDA_AHEAD,
+    OPT_KDA_FIXED_PEER,
     OPT_KDA_PEER_GATE,
     OPT_NORM_AHEAD,
     OPT_PAD_SKIP,
@@ -133,9 +134,13 @@ def plan(
     gram_cache=False,
     tail_groups=False,
     split=1,
+    layout_nbk=None,
 ):
-    """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift). ``tail_groups``:
-    the build's ``tail_groups(...)`` (0 / False, 1 / True: group CTAs, 3: and OPT_ROUTER_TILES' router tiles)."""
+    """(combined Plan, pre plan, post plan). ``layout_nbk`` fixes both scalar exchange capacities so
+    a later layer's peer flags never land on an earlier layer's raw tiles in the same half."""
+    if layout_nbk is not None:
+        assert 0 <= nvb_a <= layout_nbk and 0 <= nvb_m <= layout_nbk
+        nvb_a = nvb_m = layout_nbk
     pp = pre.plan(m, cfg.up, cfg.inp, k1.NPROJ, nvb_a, L, True)
     po = post.plan(m, cfg.oproj, cfg.front, nf, nvb_m)
     p = Plan()
@@ -385,6 +390,7 @@ def kda_layer(
         gram_cached is not None,
         tmode,
         split,
+        layout_nbk=nbk if opt & OPT_KDA_FIXED_PEER else None,
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -535,6 +541,7 @@ def kda_layer(
         (OPT_SDOWN_PLACE if sd_place else 0)
         | (topk_bit if topk_slim else 0)
         | (OPT_KDA_AHEAD if kda_ahead else 0)
+        | (opt & OPT_KDA_FIXED_PEER if (nvb_a, nvb_m) != (nbk, nbk) else 0)
         | (OPT_HEADS_EARLY if heads_early else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
         | (mf.groups_bit(m) if tail_grp else 0)

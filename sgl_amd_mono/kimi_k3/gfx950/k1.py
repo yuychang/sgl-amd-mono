@@ -644,9 +644,9 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
 
     need = kda.scratch_bytes(packed.key)
-    assert need <= runner.scratch.numel(), (
+    assert need <= runner.scratch_for(packed.key).numel(), (
         f"K1 layer {packed.i} needs {need} B of scratch, the runner has "
-        f"{runner.scratch.numel()}"
+        f"{runner.scratch_for(packed.key).numel()}"
     )
     # A block-write layer stores its bank row at block write_idx: the bank must
     # hold that block, or the last token's row lands past the allocation.
@@ -696,7 +696,7 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
             else None
         ),
         core_out=torch.empty(rows, kda.PROJ, dtype=torch.bfloat16, device=device),
-        scratch=runner.scratch,
+        scratch=runner.scratch_for(packed.key),
         epoch=runner.epoch,
         layer=packed.i,
     )
@@ -1078,7 +1078,7 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state) -> torch.Tensor:
         ),
         init_slot=state["slot_i32"] if packed.key.init_committed else None,
         core_out=core,
-        scratch=runner.scratch,
+        scratch=runner.scratch_for(packed.key),
         epoch=runner.epoch,
         # K2 takes slot 128 + i. The slots below it are free for exactly one
         # more launch a layer. A tag only has to tell apart the pairs live at

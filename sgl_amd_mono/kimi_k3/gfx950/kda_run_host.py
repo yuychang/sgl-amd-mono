@@ -84,7 +84,7 @@ def _table(runner, run: Run, states: list, blocks) -> Optional[torch.Tensor]:
 def _launch(runner, run: Run, states: list, **given) -> bool:
     table = _table(runner, run, states, given["blocks"])
     if table is not None:
-        kda_run.kda_run_launch(run.key, table, layer=run.layers[0].i, given=given, **runner.launch_args())
+        kda_run.kda_run_launch(run.key, table, layer=run.layers[0].i, given=given, **runner.launch_args(run.key.k2))
     return table is not None
 
 

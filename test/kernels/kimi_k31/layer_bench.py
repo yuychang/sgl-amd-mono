@@ -21,7 +21,7 @@ from chain_bench import EPS, attn_res_ref
 from gemm_coll_bench import graph_us
 from pre_attn_bench import kda_ref, win_bufs, win_ref
 
-from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE, OPT_KDA_FIXED_PEER
 
 TP = 8
 SETS = 3
@@ -412,6 +412,7 @@ def run(args, m, rank, dev, cpu):
             any_gc,
             lay.tail_groups(m, c, nf, args.sort, o),
             lay.head_split(m, L, o),
+            layout_nbk=nbk if o & OPT_KDA_FIXED_PEER else None,
         )[0]
         for c, o in zip(arm_cfgs, [args.opt] + arm_opts)
     ]
