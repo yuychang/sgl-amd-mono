@@ -28,6 +28,7 @@ HOOK = "_mono_rows"
 HOOKED = "sglang.srt.models.kimi_k3_amd.moe"
 SGLANG_READS = {
     "srt/models/kimi_k3.py": ("forward_pre_o_proj",),
+    "srt/distributed/parallel_state.py": ("all_to_all_single",),
     "srt/models/kimi_k3_amd/moe.py": ("ffn_row_shards_hip", "_row_shards"),
 }
 
@@ -119,6 +120,19 @@ class RowsOProj:
 
     def __init__(self, exchange: Exchange, weight: torch.Tensor) -> None:
         self.exchange, self.weight = exchange, weight
+
+    def graph_o_proj(self, core: torch.Tensor, group) -> torch.Tensor:
+        tokens = core.shape[0]
+        assert group.world_size == rows.WORLD and tokens % rows.WORLD == 0
+        assert core.shape == (tokens, COLUMNS) and core.dtype == torch.bfloat16
+        local_rows = tokens // rows.WORLD
+        source = core.contiguous().view(-1)
+        received = torch.empty_like(source)
+        group.all_to_all_single(received, source)
+        heads = received.view(rows.WORLD, local_rows, COLUMNS).transpose(0, 1)
+        output = core.new_empty(local_rows, HIDDEN)
+        whole_product(heads.reshape(local_rows, -1), self.weight, output)
+        return output
 
     @staticmethod
     def takes(tokens: int) -> bool:

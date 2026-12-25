@@ -8,14 +8,17 @@ eighth of the rows: every key is read once, and neither the input nor the output
 The ranks exchange the new KV and index rows instead (704 bf16 columns a row), because decode context parallelism keeps
 token p on rank p mod 8. What is stored, and what is gathered from the caches, are SGLang's own calls and bytes.
 
-SGLang's kernels run every step. New on each rank are the whole output gate and o_proj, 352 MB a layer; the whole Q and
-V weights are there already (``--dcp-replicate-q-proj``).
+New on each rank are the whole output gate and o_proj, 352 MB a layer; the whole Q and V weights are there already
+(``--dcp-replicate-q-proj``). Optional paired sparse attention shares KV but preserves the per-16-head arithmetic.
 """
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
+import os
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -24,12 +27,14 @@ from sgl_amd_mono.kimi_k31.gfx950 import rows
 from sgl_amd_mono.kimi_k31.gfx950.rows import host
 
 logger = logging.getLogger(__name__)
+OPTIONS = frozenset(filter(None, os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_ATTN", "").split(",")))
 
 # Up to these rows AITER's tuned tiles for the first projection and the gate round two partial sums to bf16 before they
 # add them. SGLang's own path runs both on every row of the batch, where hipBLASLt adds once.
 HIPBLASLT_ROWS = 1024
 
 SGLANG_READS = {
+    "srt/models/kimi_k3_amd/moe.py": ("_hip_moe_side_stream",),
     "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
         "fused_qk_rmsnorm_bf16",
     ),
@@ -45,11 +50,23 @@ SGLANG_READS = {
     "srt/layers/attention/dsa/dsa_indexer.py": (
         "_get_q_k_bf16",
         "_get_topk_ragged",
+        "_indexer_tp_split",
+        "_use_aiter_preshuffle",
         "_should_skip_logits_computation",
         "_store_index_k_cache",
         "shard_q_bounds",
     ),
-    "srt/layers/attention/dsa/dsa_indexer_hip.py": ("fp4_prefill_q",),
+    "srt/layers/attention/dsa/dsa_indexer_hip.py": (
+        "fp4_prefill_q",
+        "fp4_dcp_gather_index_k",
+        "fp4_dcp_gather_index_k(raw_rows)",
+        "tp_split_topk_rows",
+        "tp_split_gather_topk",
+    ),
+    "srt/layers/attention/dsa/dsa_topk_backend.py": ("TopkTransformMethod", "is_sgl_kernel",),
+    "srt/layers/attention/dsa/dsa_indexer_metadata.py": (
+        "get_indexer_kvcache_range", "get_indexer_seq_len_cpu", "get_logical_page_table", "get_page_table_1",
+    ),
     "srt/layers/attention/dsa_backend.py": (
         "dcp_gather_kv_cache",
         "dcp_gathered_prefill",
@@ -75,6 +92,20 @@ HEADS, Q_LATENT, KV_LATENT = 96, 1536, 512
 NOPE, ROPE, VALUE, INDEX_KEY = 128, 64, 128, 128
 # The heads SGLang's gfx950 sparse attention takes at once: a row of 96 is six rows of 16.
 KERNEL_HEADS = 16
+
+
+@functools.cache
+def pair_ops():
+    from sgl_amd_mono.common.hip_ext import load
+
+    path = Path(__file__).with_name("pair.hip")
+    return load("sgl_amd_mono_k31_pair", {path.name: path.read_text()}, rows.ARCH)
+
+
+def paired_sparse(q_nope, q_rope, kv, top, scale):
+    output = torch.empty_like(q_nope)
+    pair_ops().pair(q_nope, q_rope, kv, top, output, scale)
+    return output
 
 
 def refusal(layers) -> Optional[str]:
@@ -167,9 +198,10 @@ def sixteen_heads(t: torch.Tensor) -> torch.Tensor:
 class RowsAttention:
     """One DSA layer's attention on row shards, which SGLang asks for each prefill batch."""
 
-    def __init__(self, attn, group, rank: int, gate, o_proj) -> None:
+    def __init__(self, attn, group, rank: int, gate, o_proj, search_stream=None) -> None:
         self.attn, self.group, self.rank = attn, group, rank
         self.gate, self.o_proj_weight = gate, o_proj
+        self.search_stream = search_stream
 
     takes = staticmethod(host.RowsOProj.takes)
 
@@ -190,20 +222,40 @@ class RowsAttention:
         assert attn.w_vc_qrep is not None, "SGLang made no whole Q and V weights"
         q, k_nope, k_rope = self._latents(x, batch)
         query, key, _ = attn.indexer._get_q_k_bf16(q, x, None, False, batch)
-        heads = a16w16_linear(q, attn.q_b_proj_qrep_weight).view(-1, HEADS, NOPE + ROPE)
+        filtered = "filter" in OPTIONS and self._filter_usable(
+            dsa_backend(batch).get_indexer_metadata(attn.layer_id, batch)
+        )
+        if not filtered:
+            heads = a16w16_linear(q, attn.q_b_proj_qrep_weight).view(-1, HEADS, NOPE + ROPE)
         new = self._every_row(torch.cat([k_nope, k_rope, key], dim=-1), size, tokens)
         k_nope, k_rope, key = new.split([KV_LATENT, ROPE, INDEX_KEY], dim=-1)
         attn.indexer._store_index_k_cache(
             forward_batch=batch, layer_id=attn.layer_id, key=key
         )
-        top = self._search(query, x, tokens, batch)
+        if filtered:
+            from sgl_amd_mono.kimi_k31.gfx950.rows.filtered import prefill_filter_topk_fp4
+
+            search = self._filter_inputs(query, x, tokens, batch)
+            top = x.new_empty((valid, attn.indexer.index_topk), dtype=torch.int32)
+            side = self.search_stream if "overlap" in OPTIONS else None
+            if side is not None:
+                side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                prefill_filter_topk_fp4(**search, out=top)
+            kv = self._cache(k_nope, k_rope, batch)
+            heads = a16w16_linear(q, attn.q_b_proj_qrep_weight).view(-1, HEADS, NOPE + ROPE)
+        else:
+            top = self._search(query, x, tokens, batch)
         q_nope = q.new_empty(valid, HEADS, KV_LATENT)
         torch.bmm(
             heads[..., :NOPE].transpose(0, 1),
             attn.w_kc_qrep,
             out=q_nope.transpose(0, 1),
         )
-        kv = self._cache(k_nope, k_rope, batch)
+        if not filtered:
+            kv = self._cache(k_nope, k_rope, batch)
+        elif side is not None:
+            torch.cuda.current_stream().wait_stream(side)
         latent = self._sparse(q_nope, heads[..., NOPE:], kv, top, batch)
         core = q.new_empty(valid, HEADS, VALUE)
         torch.bmm(latent.transpose(0, 1), attn.w_vc_qrep, out=core.transpose(0, 1))
@@ -244,6 +296,89 @@ class RowsAttention:
         every = own.new_empty((rows.WORLD * size, own.shape[1]))
         self.group.all_gather_into_tensor(every, own.contiguous())
         return every[:tokens]
+
+    def _filter_usable(self, meta) -> bool:
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+        indexer = self.attn.indexer
+        return (
+            meta.topk_backend.is_sgl_kernel()
+            and not meta.force_unfused_topk
+            and meta.topk_transform_method == TopkTransformMethod.RAGGED
+            and meta.attn_metadata.topk_indices_offset is not None
+            and indexer.index_topk == 2048
+            and indexer.n_heads == 32
+            and indexer.head_dim == 128
+            and indexer.num_init_tokens == indexer.num_local_tokens == 0
+            and indexer.linear_gate is None
+            and indexer.sampled_prefill_topk is None
+            and 32768 <= int(meta.get_indexer_seq_len_cpu().sum()) < 1 << 24
+        )
+
+    def filter_short(self, batch, meta, table, packed, weights, output) -> bool:
+        """The eager indexer inside a prefill graph still hands all rows to head-sharded attention."""
+        if "short" not in OPTIONS or not 1024 <= packed.shape[0] <= host.GRAPH_TOKENS:
+            return False
+        if (
+            torch.cuda.is_current_stream_capturing()
+            or batch.attn_cp_metadata is not None
+            or meta.attn_metadata.shard_q_bounds is not None
+            or meta.dcp_size != 1
+            or not self._filter_usable(meta)
+        ):
+            return False
+        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
+            tp_split_gather_topk,
+            tp_split_topk_rows,
+        )
+
+        from sgl_amd_mono.kimi_k31.gfx950.rows.filtered import prefill_filter_topk_fp4
+
+        count = meta.get_indexer_kvcache_range()[0].shape[0]
+        split = self.attn.indexer._indexer_tp_split(batch, count)
+        if split is None or not split.gather:
+            return False
+        mine = slice(split.row_lo, split.row_hi)
+        valid = split.row_hi - split.row_lo
+        staging, local = tp_split_topk_rows(split, valid, self.attn.indexer.index_topk, output.device)
+        args = self._filter_args(meta, table, packed[mine], weights[mine], mine)
+        if valid:
+            prefill_filter_topk_fp4(**args, out=local)
+        tp_split_gather_topk(split, staging, output[:count])
+        return True
+
+    def _filter_inputs(self, query, x, tokens, batch):
+        """All inputs stay live on the caller's stream through the join, including gathered keys."""
+        from sglang.srt.layers.attention.dsa.dsa_indexer import _use_aiter_preshuffle
+        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import fp4_prefill_q
+
+        indexer, layer_id = self.attn.indexer, self.attn.layer_id
+        meta = dsa_backend(batch).get_indexer_metadata(layer_id, batch)
+        size, valid = host.shard(tokens, self.rank)
+        first = size * self.rank
+        mine = slice(first, first + valid)
+        packed, weights = fp4_prefill_q(indexer, query, x)
+        table = meta.get_logical_page_table() if _use_aiter_preshuffle else meta.get_page_table_1()
+        return self._filter_args(meta, table, packed, weights.squeeze(-1), mine)
+
+    def _filter_args(self, meta, table, packed, weights, mine):
+        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import fp4_dcp_gather_index_k
+
+        indexer, layer_id = self.attn.indexer, self.attn.layer_id
+        starts, ends = meta.get_indexer_kvcache_range()
+        keys = fp4_dcp_gather_index_k(
+            layer_id, meta, table, meta.get_indexer_seq_len_cpu(), raw_rows=True
+        )
+        return dict(
+            query=packed,
+            weights=weights,
+            weight_scale=indexer.softmax_scale,
+            kv_rows=keys,
+            ks=starts[mine],
+            ke=ends[mine],
+            topk=indexer.index_topk,
+            offsets=meta.attn_metadata.topk_indices_offset[mine],
+        )
 
     def _search(self, query, x: torch.Tensor, tokens: int, batch) -> torch.Tensor:
         """This rank's rows' keys. SGLang's search takes every row and leaves alone those outside ``shard_q_bounds``."""
@@ -291,13 +426,26 @@ class RowsAttention:
         return backend.dcp_gather_kv_cache(cache, batch, backend.forward_metadata)
 
     def _sparse(self, q_nope, q_rope, kv, top, batch) -> torch.Tensor:
-        """[rows, 96, 512]: the sparse attention of all heads, 16 at a time."""
+        """[rows, 96, 512]: 16 heads per softmax group, optionally two groups per CTA."""
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
             triton_sparse_mla_fwd,
         )
 
         n, groups, layer = q_nope.shape[0], HEADS // KERNEL_HEADS, self.attn.attn_mqa
         longest = dsa_backend(batch).forward_metadata.max_seq_len_k
+        if (
+            "pair" in OPTIONS
+            and top.shape == (n, 2048)
+            and top.dtype == torch.int32
+            and top.is_contiguous()
+            and longest >= 2048
+            and kv.numel() < 1 << 31
+            and kv.element_size() == 1
+            and kv.is_contiguous()
+            and kv.shape[-1] == 656
+            and q_rope.stride() == (HEADS * (NOPE + ROPE), NOPE + ROPE, 1)
+        ):
+            return paired_sparse(q_nope, q_rope, kv, top, layer.scaling)
         out = triton_sparse_mla_fwd(
             q_nope=sixteen_heads(q_nope),
             q_rope=sixteen_heads(q_rope),
@@ -320,6 +468,19 @@ def whole_gate(weight: torch.Tensor, group) -> torch.Tensor:
 
 def install(layers, group, device: torch.device) -> None:
     """Every layer's attention on row shards. Collective over SGLang's TP group, before the KV cache takes memory."""
+    if OPTIONS - {"filter", "overlap", "short", "pair"} or ("overlap" in OPTIONS and "filter" not in OPTIONS):
+        raise ValueError(f"unsupported K31 prefill attention options: {sorted(OPTIONS)}")
+    if "pair" in OPTIONS:
+        pair_ops()
+    if OPTIONS & {"filter", "short"}:
+        from sgl_amd_mono.kimi_k31.gfx950.rows import filtered
+
+        filtered.build()
+    side = None
+    if "overlap" in OPTIONS:
+        from sglang.srt.models.kimi_k3_amd.moe import _hip_moe_side_stream
+
+        side = _hip_moe_side_stream(device)
     before = torch.cuda.memory_allocated(device)
     for layer in layers:
         attn = layer.self_attn
@@ -329,7 +490,10 @@ def install(layers, group, device: torch.device) -> None:
             group.rank_in_group,
             whole_gate(attn.g_proj.weight.data, group),
             host.whole_weight(attn.o_proj.weight.data, group),
+            side,
         )
+        if "short" in OPTIONS:
+            attn.indexer.__dict__["_mono_fp4_prefill"] = layer.__dict__[host.HOOK].filter_short
     torch.cuda.empty_cache()
     logger.info(
         "monokernel: the attention of a prefill batch of %d to %d tokens runs on row shards: %d DSA layers, whole "

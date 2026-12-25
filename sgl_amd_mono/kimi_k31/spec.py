@@ -41,6 +41,9 @@ PREFILL_ROWS = int(os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_ROWS", "0"))
 # SGLANG_AMD_MONO_K31_PREFILL_DSA_ROWS=1: the whole attention of every DSA layer on row shards in the same batches
 # (gfx950/rows/dsa.py), for 352 MB more a layer and GPU. PREFILL_ROWS then counts KDA layers. 0, off, until served.
 PREFILL_DSA_ROWS = os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_DSA_ROWS", "0") == "1"
+PREFILL_OWNER_MODE = os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_OWNER", "0")
+PREFILL_OWNER = PREFILL_OWNER_MODE in ("1", "2")
+PREFILL_EXPERTS = os.environ.get("SGLANG_AMD_MONO_K31_PREFILL_EXPERTS", "0") == "1"
 
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
@@ -59,6 +62,7 @@ SGLANG_READS = {
         "use_ll_comm(model)",
         "use_ll_comm(comm)",
         "use_ll_comm",
+        "use_prefill_experts",
     ),
     "kernels/ops/communication/k3_ll_comm_hip.py": (
         "LLComm",
@@ -88,6 +92,9 @@ NUMERICS = Numerics(
         # vs the gathered-prefix tail, median 3.2e-3. bf16 rounding in another order.
         "layer.mid.rel": 0.006,
         "run.stream.rel": 0.006,
+        **({"prefill.local.max_abs": 0.0} if PREFILL_EXPERTS else {}),
+        **({"prefill.owner.rel": 0.006} if PREFILL_OWNER_MODE == "1" else {}),
+        **({"prefill.owner.max_abs": 0.0} if PREFILL_OWNER_MODE == "2" else {}),
     },
 )
 
@@ -148,6 +155,19 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 def _build(model, hf_config, ctx):
     built = k3._build(model, hf_config, ctx, use_wide=True)
+    if PREFILL_OWNER or PREFILL_EXPERTS:
+        from sglang.srt.models.kimi_k3_amd.moe import use_prefill_experts
+        from sglang.srt.runtime_context import get_parallel
+
+        from sgl_amd_mono.kimi_k31.gfx950.prefill_experts import RoutedPrefill
+
+        parallel = get_parallel()
+        if parallel.tp_size != 8 or parallel.attn_dcp_size != 8:
+            raise RuntimeError("K31 prefill experts require TP8 DCP8")
+        dispatch = RoutedPrefill(parallel.tp_group, built.runner.device, PREFILL_OWNER, PREFILL_EXPERTS)
+        if PREFILL_OWNER_MODE == "2":
+            dispatch.match_native_order(built.runner.device)
+        use_prefill_experts(k3._backbone(model), dispatch)
     if PREFILL_DSA_ROWS:
         _install_prefill_dsa_rows(model, built.runner.device)
     if PREFILL_ROWS:
