@@ -1366,6 +1366,13 @@ class Wide:
                     target=_tl_sampler, args=(self,), daemon=True
                 )
                 self._tl_thread.start()
+        from sgl_amd_mono.kimi_k31.gfx950 import ahead
+
+        if ahead.enabled(b, L, _layer_opt()) and _gram_cache():
+            assert list(self.slots.values()) == list(range(len(self.slots)))
+            weights = [self._expert_operands(self.layers[index])[0][:4] for index in self.slots]
+            bufs["ahead"] = ahead.History(b, weights, dev)
+            _say(f"bucket {b}: expert read-ahead on {len(weights)} KDA layers")
         self.bufs[b] = bufs
         _say(f"bucket {b}: peer {need / 1e6:.1f} MB, scratch {scratch / 1e6:.1f} MB")
         return bufs
@@ -1416,8 +1423,13 @@ class Wide:
             bufs["sort"].data_ptr(),
         )
 
-    def _build_launch(self, pk, b, L, v, cfg, gram_cached=None):
-        from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+    def _build_launch(self, pk, b, L, v, cfg, gram_cached=None, read_ahead=False):
+        from sgl_amd_mono.kimi_k31.gfx950 import layer, owner_layer
+
+        opt = _layer_opt()
+        owner = b in (48, 54, 60, 66, 72) and owner_layer.enabled(b, L, opt, self.ring, self.state_bf16)
+        assert not read_ahead or (b == 96 and not owner)
+        lay = owner_layer if owner or read_ahead else layer
 
         return lay.kda_layer(
             b,
@@ -1443,7 +1455,8 @@ class Wide:
             o_fmt=pk.o_fmt,
             state_bf16=self.state_bf16,
             ring=self.ring,
-            opt=_layer_opt(),
+            opt=opt if owner else opt & ~(7 << 42),
+            **({"read_ahead": True} if read_ahead else {}),
             timeline="slots" if _tl_dump() else False,
             gram_cached=gram_cached,
         )[0]
@@ -1515,7 +1528,7 @@ class Wide:
             front_rows=pk.front_rows,
             sort=_launch_sort(b),
             o_fmt=pk.o_fmt,
-            opt=_layer_opt(),
+            opt=_layer_opt() & ~(7 << 42),
             timeline="slots" if _tl_dump() else False,
         )
 
@@ -2028,6 +2041,7 @@ class Wide:
         R = rows // L
         b = next(x for x in self.buckets if x >= rows)
         bufs = self._ensure(b=b, L=L)
+        history = bufs.get("ahead")
         cfg = bufs["cfg"]
         start(fb)
         zero_allocator = BumpAllocator(
@@ -2151,8 +2165,10 @@ class Wide:
                     gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
                     gram = (nc_a, min(gc_kda, v["nvb_m"]))
                     gc_kda = max(gc_kda, v["nvb_m"])
+                active = bufs if history is None else dict(bufs, ids=history.ids[self.slots[li]])
                 _run_compiled(
                     self._build_launch(
+                        read_ahead=history is not None,
                         pk=pk,
                         b=b,
                         L=L,
@@ -2160,7 +2176,7 @@ class Wide:
                         cfg=cfg,
                         **({} if gram is None else {"gram_cached": gram}),
                     ),
-                    *self._launch_args(pk, b, bufs, tab, ping, self.slots[li], pre),
+                    *self._launch_args(pk, b, active, tab, ping, self.slots[li], pre),
                     torch.cuda.current_stream(),
                 )
                 if n == 0:
@@ -2185,7 +2201,7 @@ class Wide:
                     pk.moe,
                     bufs["lat"][:rows],
                     bufs["logits"][:rows],
-                    bufs["ids"][:rows],
+                    active["ids"][:rows],
                     bufs["w"][:rows],
                     lat_p[:rows],
                     # the launch sorted all b rows: usable only when the step fills its bucket (pad = M = rows)
@@ -2198,6 +2214,8 @@ class Wide:
             hidden = set_written(self._exit_stream(last.moe, b, rows, bufs, ping), fb)
             if run[-1] in captures:
                 aux.append(m._dspark_capture_stream(run[-1], hidden, fb))
+        if history is not None:
+            history.update()
         hidden = final_norm(hidden, fb, m._final_read, capture=None, skip_empty=True)
         m.attn_bank.close()
         if m.dspark_layers_to_capture is not None:
