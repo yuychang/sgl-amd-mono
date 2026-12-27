@@ -255,6 +255,8 @@ def _row_override(
 
 
 NARROW = 8  # rows up to this run Kimi-K3's launches (the wide launch starts at 2 requests above 8 rows)
+SMALL_OWNER_ROWS = (12, 18, 24, 30, 36, 42)
+SMALL_OWNER = os.environ.get("SGLANG_AMD_MONO_K31_SMALL_OWNER", "0") == "1"
 
 
 def tokens() -> int:
@@ -1427,7 +1429,8 @@ class Wide:
         from sgl_amd_mono.kimi_k31.gfx950 import layer, owner_layer
 
         opt = _layer_opt()
-        owner = b in (48, 54, 60, 66, 72) and owner_layer.enabled(b, L, opt, self.ring, self.state_bf16)
+        eligible = b in (48, 54, 60, 66, 72) or (SMALL_OWNER and b in SMALL_OWNER_ROWS)
+        owner = eligible and owner_layer.enabled(b, L, opt, self.ring, self.state_bf16)
         assert not read_ahead or (b == 96 and not owner)
         lay = owner_layer if owner or read_ahead else layer
 

@@ -1,6 +1,7 @@
 import pytest
 
 from sgl_amd_mono.kimi_k31 import opt, wide
+from sgl_amd_mono.kimi_k31.gfx950 import owner_layer
 from sgl_amd_mono.kimi_k31.gfx950.stages import flow, kda_wide
 
 
@@ -32,3 +33,24 @@ def test_resident_bounds(rows):
     assert front[1] in (96, 128) and down[1] == 64
     left = flow.PAGES - 2 * flow.ip_prefix(rows)
     assert left >= 4 * ((inp[0] + 63) // 64)
+
+
+@pytest.mark.parametrize('rows', wide.SMALL_OWNER_ROWS)
+def test_small_owner(rows):
+    word = 33243365654399
+    assert owner_layer.enabled(rows, 6, word, True, False)
+    assert not owner_layer.enabled(rows, 8, word, True, False)
+    assert not owner_layer.enabled(rows, 6, word, False, False)
+    assert not owner_layer.enabled(rows, 6, word, True, True)
+    assert not owner_layer.enabled(rows, 6, word & ~owner_layer.ROW_OWNER, True, False)
+    up, inp, out, front, down = [
+        tuple(map(int, dims.split(':'))) for dims in wide.cfg_rows(rows, 6, word)
+    ]
+    assert up[1::3] == (64, 8) and inp[1::3] == (128, 4)
+    assert out[1::3] == ((128, 4) if rows <= 32 else (64, 2))
+    assert front[-1] == 8 and down[-1] == 1
+    assert all(tile[0] >= rows for tile in (up, inp, out, front, down))
+    pages = 6 * (out[1] // 64)
+    assert (flow.PAGES - pages) * flow.BLOCK >= kda_wide.lds_floats(6) + 6 * 128
+    assert 6 * flow.PAGE <= 1536 // out[-1]
+    assert (7168 // out[1]) * out[-1] == 224

@@ -7,7 +7,7 @@ from sgl_amd_mono.kimi_k31.gfx950 import ahead, owner_layer
 def test_specialization_support(monkeypatch, rows):
     monkeypatch.setattr(ahead, "ENABLED", True)
     for word in (258016821119, 2457040076671, 33243365654399):
-        receives = word == 33243365654399 and rows in (48, 54, 60, 66, 72, 96)
+        receives = word == 33243365654399 and rows in (12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 96)
         assert owner_layer.enabled(rows, 6, word, True, False) == receives
         assert not owner_layer.enabled(rows, 6, word, False, False)
         assert not owner_layer.enabled(rows, 6, word, True, True)

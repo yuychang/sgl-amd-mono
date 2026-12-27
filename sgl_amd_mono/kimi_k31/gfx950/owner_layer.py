@@ -18,11 +18,11 @@ import dataclasses
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import buffer_ops, guard
-from sgl_amd_mono.common.ops import CM_DEV, KernArgs, load_ptr64, rsrc
+from sgl_amd_mono.common.ops import CM_DEV, CM_NT, KernArgs, load_ptr64, rsrc
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -247,7 +247,18 @@ ROW_OWNER = 7 << 42
 
 
 def enabled(rows, length, opt, ring, state_bf16):
-    return length == 6 and rows in (48, 54, 60, 66, 72, 96) and ring and not state_bf16 and opt == 33243365654399
+    return length == 6 and (rows in range(12, 73, 6) or rows == 96) and ring and not state_bf16 and opt == 33243365654399
+
+
+def _prime_quarter(storage, tid, weight, task):
+    column = (task // 4) * 128
+    start = (task % 4) * (KO // 4)
+    load = flow.issue(tid, rsrc(weight), KO, start, column, 2, CM_NT, H)
+    gpu.barrier()
+    for step in range_constexpr(6):
+        load(storage + (flow.PAGES - 12 + step * 2) * flow.BLOCK, step)
+    rocdl.sched_barrier(0)
+    gpu.barrier()
 
 
 def _warm(table, entry, tid, groups):
@@ -346,7 +357,7 @@ def kda_layer(
     assert capture in (False, "attn_res", "prefix"), capture
     gram_cached = tuple(gram_cached or (0, 0)) if opt & OPT_GRAM_CACHE else None
     if opt & flow.ENABLE:
-        if L != 6 or m not in range(48, 97, 6) or ip_fmt != wfmt.BF16 or o_fmt != wfmt.BF16 or opt & OPT_IP_REG:
+        if L != 6 or m not in range(12, 97, 6) or ip_fmt != wfmt.BF16 or o_fmt != wfmt.BF16 or opt & OPT_IP_REG:
             opt &= ~flow.ENABLE
         elif front_rows is not None:
             front_rows = flow.front_layout(front_rows)
@@ -400,6 +411,10 @@ def kda_layer(
 
     def prefetch(storage, *args):
         if flowing:
+            if args[2] == KO and go.ks == 4:
+                rocdl.sched_barrier(0)
+                gpu.barrier()
+                return 6, [], None, 10
             return flow.begin(storage, *args, window=8 if m == 90 or (header and m > 64) else 10)
         return w_preload(*args)
     assert (
@@ -526,7 +541,7 @@ def kda_layer(
         and not state_bf16
         and not ip_regs
         and split == 1
-        and n_k + n_i > BLOCKS
+        and (header or n_k + n_i > BLOCKS)
         and kda_base + n_k <= BLOCKS
     )
     kda_base = kda_base if kda_ahead else 0
@@ -639,8 +654,12 @@ def kda_layer(
         kwl += L * k1.HD
     if flowing:
         assert n_u <= BLOCKS and n_i <= BLOCKS and n_o <= BLOCKS
-        assert kwl <= flow.output_base(m)
-        assert gi.bn == 128 and gi.ks == 4 and tmi == 1 and go.bn == gu.bn == 64
+        assert gi.bn == 128 and gi.ks == 4 and tmi == 1 and gu.bn == 64
+        if go.ks == 4:
+            assert go.bn == 128 and tmo == 1 and kto == 6 * flow.PAGE
+            assert kwl <= (flow.PAGES - 12) * flow.BLOCK
+        else:
+            assert go.bn == 64 and kwl <= flow.output_base(m)
     if receiver:
         assert max(gu.ks, gi.ks, go.ks, gf.ks) < CNT_STRIDE // 2
         assert n_u <= THREADS and tmu == 1 and SL == 896 and H == 8 * SL
@@ -1334,7 +1353,10 @@ def kda_layer(
                     _warm(ka("topk_ids").topk_ids + Int64(m * 64), bid + 256, tid, 4)
             if const_expr(flowing):
                 if bid < n_o:
-                    flow.prime(lds.xs.ptr, tid, ka("wo").wo, KO, H, bid, go.ks, m)
+                    if const_expr(go.ks == 4):
+                        _prime_quarter(lds.xs.ptr, tid, ka("wo").wo, bid)
+                    else:
+                        flow.prime(lds.xs.ptr, tid, ka("wo").wo, KO, H, bid, go.ks, m)
             a = ka("kda_tab", "scratch")
             proj, kdone = sr(a, "proj"), sr(a, "kdone")
             if const_expr(read_splits):
