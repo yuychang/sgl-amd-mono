@@ -10,6 +10,8 @@ mailbox read, including after the last layer before the next use.
 
 import ctypes
 import hashlib
+import os
+import subprocess
 from pathlib import Path
 
 import torch
@@ -26,10 +28,39 @@ SGLANG_READS = {
 }
 
 
+# Contraction would fuse the separate products and adds that the reduction order relies on.
+_FLAGS = ("-O3", "-ffp-contract=off", "--offload-arch=gfx950", "-fPIC", "-shared")
+
+
 def binary_path(name="prefill_experts"):
+    """The library of ``name``.hip in the cache; the first rank to need it builds it, the rest wait."""
     source = Path(__file__).with_name(name + ".hip")
     digest = hashlib.sha256(source.read_bytes()).hexdigest()[:20]
-    return cache_dir() / "hip" / f"k31_prefill_gfx950_{digest}.so"
+    library = cache_dir() / "hip" / f"k31_prefill_gfx950_{digest}.so"
+    if not library.is_file():
+        import filelock
+
+        library.parent.mkdir(parents=True, exist_ok=True)
+        with filelock.FileLock(f"{library}.lock"):
+            if not library.is_file():
+                _build(source, library)
+    return library
+
+
+def _build(source, library):
+    from torch.utils import cpp_extension
+
+    hipcc = Path(cpp_extension.ROCM_HOME or "/opt/rocm") / "bin" / "hipcc"
+    partial = library.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        done = subprocess.run(
+            [str(hipcc), *_FLAGS, str(source), "-o", str(partial)], capture_output=True, text=True
+        )
+        if done.returncode:
+            raise RuntimeError(f"K31 prefill: {source.name} does not build: {done.stderr[-2000:]}")
+        partial.replace(library)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def load():

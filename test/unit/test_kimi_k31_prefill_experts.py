@@ -10,6 +10,7 @@ from sgl_amd_mono.kimi_k31.gfx950 import prefill_experts
 @pytest.fixture
 def route(monkeypatch):
     monkeypatch.setattr(prefill_experts.ctypes, "CDLL", Mock())
+    monkeypatch.setattr(prefill_experts, "_build", Mock())
     return prefill_experts.RoutedPrefill(SimpleNamespace(rank_in_group=0), "cpu", False, True)
 
 
@@ -76,3 +77,36 @@ def test_graph_keeps_original_gate(route, monkeypatch):
     assert route(*arguments(route, 4096), capturing=True).shape == (512, 3584)
     route.deliver.assert_called_once()
     assert not ops._down.call_args.kwargs["shuffled_scale"]
+
+
+@pytest.fixture
+def compiler(monkeypatch, tmp_path):
+    def run(command, **_):
+        output = command[command.index("-o") + 1]
+        with open(output, "w") as file:
+            file.write("library")
+        return SimpleNamespace(returncode=run.status, stderr="bad source")
+
+    run.status = 0
+    calls = Mock(side_effect=run)
+    monkeypatch.setenv("SGLANG_AMD_MONO_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(prefill_experts.subprocess, "run", calls)
+    return calls, run
+
+
+@pytest.mark.parametrize("name", ["prefill_experts", "prefill_order"])
+def test_library_is_built_once_without_contraction(compiler, name):
+    calls, _ = compiler
+    library = prefill_experts.binary_path(name)
+    assert library.read_text() == "library"
+    assert prefill_experts.binary_path(name) == library
+    assert calls.call_count == 1
+    assert "-ffp-contract=off" in calls.call_args.args[0]
+
+
+def test_failed_build_leaves_no_library(compiler, tmp_path):
+    _, run = compiler
+    run.status = 1
+    with pytest.raises(RuntimeError, match="bad source"):
+        prefill_experts.binary_path()
+    assert not [path for path in tmp_path.rglob("*") if path.suffix in (".so", ".tmp")]

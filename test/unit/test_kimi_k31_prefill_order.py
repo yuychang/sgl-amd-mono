@@ -36,7 +36,10 @@ def test_single_round_and_unrecognized_order(probes):
 def test_missing_order_keeps_native_collective(monkeypatch):
     import ctypes
 
+    from sgl_amd_mono.kimi_k31.gfx950 import prefill_experts
+
     monkeypatch.setattr(ctypes, "CDLL", Mock())
+    monkeypatch.setattr(prefill_experts, "_build", Mock())
     dispatch = RoutedPrefill(Mock(rank_in_group=2), "cpu", False, True)
     dispatch.owner = True
     dispatch.orders = {512: object()}
