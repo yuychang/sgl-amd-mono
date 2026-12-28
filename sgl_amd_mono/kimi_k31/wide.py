@@ -257,6 +257,9 @@ def _row_override(
 NARROW = 8  # rows up to this run Kimi-K3's launches (the wide launch starts at 2 requests above 8 rows)
 SMALL_OWNER_ROWS = (12, 18, 24, 30, 36, 42)
 SMALL_OWNER = os.environ.get("SGLANG_AMD_MONO_K31_SMALL_OWNER", "0") == "1"
+# The MoE exit, the residual sum and the DSA front projection in one launch at 2 to 8 requests of 6 tokens,
+# and mono experts from 12 rows. Needs SMALL_OWNER and SMALL_EXPERTS=packed. Qualified at C16 only.
+JOINED = os.environ.get("SGLANG_AMD_MONO_K31_JOINED", "0") == "1"
 
 
 def tokens() -> int:
@@ -1375,6 +1378,11 @@ class Wide:
             weights = [self._expert_operands(self.layers[index])[0][:4] for index in self.slots]
             bufs["ahead"] = ahead.History(b, weights, dev)
             _say(f"bucket {b}: expert read-ahead on {len(weights)} KDA layers")
+        if JOINED and L == 6 and b in (12, 18, 24, 30, 36, 42, 48):
+            from sgl_amd_mono.kimi_k31.gfx950.joined import Joined
+
+            assert SMALL_OWNER and _gram_cache() and self.ring and not self.state_bf16
+            bufs["joined"] = Joined(self, b)
         self.bufs[b] = bufs
         _say(f"bucket {b}: peer {need / 1e6:.1f} MB, scratch {scratch / 1e6:.1f} MB")
         return bufs
@@ -1425,7 +1433,7 @@ class Wide:
             bufs["sort"].data_ptr(),
         )
 
-    def _build_launch(self, pk, b, L, v, cfg, gram_cached=None, read_ahead=False):
+    def _build_launch(self, pk, b, L, v, cfg, gram_cached=None, read_ahead=False, projection=False):
         from sgl_amd_mono.kimi_k31.gfx950 import layer, owner_layer
 
         opt = _layer_opt()
@@ -1434,6 +1442,10 @@ class Wide:
         assert not read_ahead or (b == 96 and not owner)
         lay = owner_layer if owner or read_ahead else layer
 
+        if projection:
+            from sgl_amd_mono.kimi_k31.gfx950 import joined_entry as lay
+
+            assert owner and gram_cached is not None
         return lay.kda_layer(
             b,
             cfg,
@@ -1946,7 +1958,12 @@ class Wide:
         from sgl_amd_mono.common.launch import _run_compiled
 
         layer = pk.layer
-        h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
+        joined = bufs.get("joined")
+        if joined is None:
+            h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
+        else:
+            h = joined.norm
+            layer.self_attn.__dict__["_mono_joined"] = joined.qkv
         prefix = written_residual(fb)
         assert prefix is not None and prefix.shape == (rows, H), (prefix, rows)
         if pk.pre_w is not None and bufs["dsa_pre"] is not None:
@@ -1985,7 +2002,11 @@ class Wide:
                 attn.__dict__.pop("_mono_pre", None)
                 attn.indexer.__dict__.pop("_mono_pre", None)
         else:
-            core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+            try:
+                core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+                assert "_mono_joined" not in layer.self_attn.__dict__
+            finally:
+                layer.self_attn.__dict__.pop("_mono_joined", None)
         assert core.shape == (rows, KO), (core.shape, rows, KO)
         cur = 1 - ping
         _run_compiled(
@@ -2055,6 +2076,14 @@ class Wide:
         m.attn_bank.open(hidden, _cdiv(m.end_layer, m.config.attn_res_block_size), None)
         aux = AuxHiddenStateList()
         ks = self._kda_step(fb, R, L, bufs)
+        joined = bufs.get("joined")
+        if joined is not None:
+            assert rows == b
+
+        def leave(params, ping):
+            if joined is not None and params.i + 1 in self.dsa_layers:
+                return joined.enter(self, params.i + 1, bufs, ping)
+            return self._exit_stream(params.moe, b, rows, bufs, ping)
         self.epoch[0].add_(1)
         cols = self.cols
         i = m.start_layer
@@ -2100,7 +2129,7 @@ class Wide:
                 entry_prefix = None
                 if i not in self.entry:
                     hidden = set_written(
-                        self._exit_stream(pk.moe, b, rows, bufs, ping), fb
+                        leave(pk, ping), fb
                     )
                     if i in captures:
                         aux.append(m._dspark_capture_stream(i, hidden, fb))
@@ -2179,7 +2208,7 @@ class Wide:
                         cfg=cfg,
                         **({} if gram is None else {"gram_cached": gram}),
                     ),
-                    *self._launch_args(pk, b, active, tab, ping, self.slots[li], pre),
+                    *self._launch_args(pk, b, active, tab, ping, li - 1 if joined is not None else self.slots[li], pre),
                     torch.cuda.current_stream(),
                 )
                 if n == 0:
@@ -2214,7 +2243,7 @@ class Wide:
                 ping = cur
             # leave: the last layer's MoE tail on SGLang
             last = self.layers[run[-1]]
-            hidden = set_written(self._exit_stream(last.moe, b, rows, bufs, ping), fb)
+            hidden = set_written(leave(last, ping), fb)
             if run[-1] in captures:
                 aux.append(m._dspark_capture_stream(run[-1], hidden, fb))
         if history is not None:

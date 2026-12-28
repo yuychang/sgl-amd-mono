@@ -34,10 +34,13 @@ SGLANG_READS = {
 SOURCES = kernel_sources(__name__)
 _MODE = os.environ.get("SGLANG_AMD_MONO_K31_SMALL_EXPERTS", "0")
 PACK_SCALES = _MODE == "packed"
+JOINED = os.environ.get("SGLANG_AMD_MONO_K31_JOINED", "0") == "1"  # see wide.py
+assert PACK_SCALES or not JOINED, "SGLANG_AMD_MONO_K31_JOINED needs SGLANG_AMD_MONO_K31_SMALL_EXPERTS=packed"
+SMALL_ROWS = ((12, 18, 24, 30) if JOINED else ()) + (36, 42, 48, 54, 60, 66, 72)
 
 
 def small_enabled(rows):
-    return _MODE in ("1", "packed") and rows in (36, 42, 48, 54, 60, 66, 72)
+    return _MODE in ("1", "packed") and rows in SMALL_ROWS
 
 
 def tile_order(rows):
@@ -235,7 +238,7 @@ def build(group, ahead, sources=SOURCES, *, small=False, packed_scales=False):
 
 
 TOPK = 16
-MIN_ROWS, MAX_ROWS = 16, 288
+MIN_ROWS, MAX_ROWS = (12 if JOINED else 16), 288
 
 
 class Buffers(msgspec.Struct, frozen=True):
