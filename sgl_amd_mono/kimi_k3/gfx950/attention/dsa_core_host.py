@@ -55,10 +55,11 @@ class DsaCore:
     """One rank's joined launch. Built once, outside any graph capture: the exchange buffer's
     handshake is collective and the warm-up launch compiles."""
 
-    def __init__(self, runner, width: int, group) -> None:
+    def __init__(self, runner, width: int, group, one_store: bool = False) -> None:
         self.runner = runner
         self.key = dc.DsaCoreBuild(
             pages=ip.leaf_pages(width),
+            one_store=one_store,
             fault_site=runner.fault_site,
             fault_after=runner.fault_after,
         )

@@ -59,6 +59,7 @@ class IndexSplitBuild(msgspec.Struct, frozen=True):
     timeline: bool = False
     fault_site: int = 0
     fault_after: int = 0
+    one_store: bool = False  # a leaf's staircase with one store a bin, its slots filled down when read
 
     @property
     def groups(self) -> int:
